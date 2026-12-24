@@ -175,7 +175,8 @@ priv fn flash_cookie(value: str, max_age: u64) -> str {
 pub layer App: http.App needs { Site, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         Site.draw(mut b)?
-        b.add(.Get, "/assets/{file}", ASSET)?
+        // Nested, as an import map's `assets/controllers/...` are.
+        b.add(.Get, "/assets/*file", ASSET)?
         b.add(.Get, "/{file}", PUBLIC)?
     }
 

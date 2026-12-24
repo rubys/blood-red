@@ -5,7 +5,10 @@ A small web framework for [Blood](https://github.com/anomalyco/blood), modelled 
 independent project, not part of Blood.
 
 **This is a proof of concept** on a language that hasn't reached 1.0. It has one example, the Rails
-blog demo with live updates, and does only what that example needs. Don't put it in production.
+blog demo with live updates, and does only what that example and
+[Red Ballroom](https://github.com/rubys/red-ballroom) need. Red Ballroom serves part of a production
+Rails app, [showcase](https://github.com/rubys/showcase), from that app's own databases. Don't put
+Blood Red in production.
 Claude wrote most of the code.
 
 ## Run the blog
@@ -62,10 +65,10 @@ errors.
 | Rails | Here |
 |---|---|
 | `resources :articles`, `root` | `red.resources`, `red.root` (`red/app.blood`) |
-| Controllers, `params`, `redirect_to`, `flash` | `red.Site`, `red.Context`, `red.redirect` (`red/app.blood`) |
+| Controllers, `params`, custom routes, `redirect_to`, `flash` | `red.Site`, `red.Context`, `red.redirect` (`red/app.blood`) |
 | Active Record, `validates`, `belongs_to` | `@derive(red.Model)` (`red/model.blood`) |
 | `broadcasts_to`, `turbo_stream_from` | `broadcasts_to:`, `red.turbo_stream_from` (`red/turbo.blood`) |
-| Action Cable | `red.Cable` and `red.CableHub` (`red/cable.blood`) |
+| Action Cable, or the `turbo_cable` gem | `red.Cable` and `red.CableHub` (`red/cable.blood`) |
 | ERB | `html"..."`, which escapes what goes into it (`html/`) |
 | `link_to`, `button_to`, `pluralize`, `truncate` | the same, except `red.delete_button` (`red/helpers.blood`) |
 | Puma, `config/` | `red.serve`, `red.Config` (`red/serve.blood`) |
@@ -132,7 +135,8 @@ times how long an edit takes to reach the page and the tests.
 1. Worker threads and reading connections, with counts in `red.Config`, once blood#3807 is done.
 2. More field types, validations and associations, then migrations derived from the structs.
 3. A form builder. Forms are the longest part of the blog's views.
-4. A second example. One app can't show which parts of this are general and which are only the blog.
+4. Grow from what Red Ballroom needs: it shows which parts of this are general and which are only
+   the blog.
 5. A `create-blog` style generator, when the shape of an app has settled.
 6. Background jobs, mail and login.
 7. PostgreSQL, and live updates across more than one process.
