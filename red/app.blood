@@ -139,6 +139,13 @@ priv fn id_from_end(c: Context, back: u64) -> i64 fails { std.NotFound } {
     std.num.parse_i64(c.ids[c.ids.len() - 1 - back]) ?? fail std.NotFound {}
 }
 
+/// A `{name}` of the path as it was written, counted from the end (0 is the last), or `""`: for
+/// one that isn't an integer, such as a heat number `3.5`.
+pub fn Context.segment(c: Context, back: u64) -> str {
+    if c.ids.len() <= back { return "" }
+    c.ids[c.ids.len() - 1 - back].clone()
+}
+
 /// A field of the submitted form, or `""`.
 pub fn Context.field(c: Context, name: str) -> str { http.Form.get_cloned(c.form, name) ?? "" }
 
