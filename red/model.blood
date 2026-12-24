@@ -2,7 +2,9 @@
 ///
 /// Give the struct `@derive(sql.Row, red.Model)` and `@red.Model(table: "comments")`. The table needs
 /// an `id INTEGER PRIMARY KEY` and `created_at` and `updated_at` text columns; the struct needs `id`
-/// and may leave the times out. Every other `str` field is one a person may set. That adds:
+/// and may leave the times out. Every other `str` field is one a person may set. Fields of type
+/// `i64`, `f64`, `bool`, or an `Option` of one of those or of `str`, are read but never set by a
+/// draft, so a model can describe a table that another program owns. That adds:
 ///
 /// - `Comment.Draft`: what a person may set, each field `""` unless given
 /// - `Comment.params(c)`: a draft from the submitted form's `comment[body]` and so on

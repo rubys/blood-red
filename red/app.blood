@@ -2,9 +2,9 @@
 /// `http.App`.
 namespace red
 
-/// The seven things a resource can do.
+/// The seven things a resource can do, or one of its own that [[route]] gave a number.
 @derive(Copy, Eq, Show)
-pub enum Action { Index, New, Create, Show, Edit, Update, Destroy }
+pub enum Action { Index, New, Create, Show, Edit, Update, Destroy, Custom(u32) }
 
 /// An app: its routes, what they do, and how it reports a problem.
 pub service Site {
@@ -16,7 +16,7 @@ pub service Site {
 }
 
 // A route's id is its resource times STRIDE plus one of these.
-priv const STRIDE: u32 = 16
+priv const STRIDE: u32 = 64
 priv const INDEX: u32 = 0
 priv const NEW: u32 = 1
 priv const CREATE: u32 = 2
@@ -32,6 +32,11 @@ priv const SHOW_JSON: u32 = 10
 priv const POST_ANY: u32 = 11
 priv const POST_PATCH: u32 = 12
 priv const POST_DELETE: u32 = 13
+// Routes from `route` are CUSTOM plus their number.
+priv const CUSTOM: u32 = 16
+
+/// The largest number [[route]] takes.
+pub const MAX_CUSTOM: u32 = 47
 
 /// The largest number a resource can have.
 pub const MAX_RESOURCE: u32 = 65_535
@@ -85,6 +90,16 @@ pub fn resources(mut b: http.RouterBuilder, resource: u32, name: str, o: Resourc
     }
 }
 
+/// Routes `method` and `path` to `resource`, as [[Action.Custom]] with `custom`, which no other route
+/// of `resource` may share: `get "counter", on:
+/// :collection` in Rails is `red.route(mut b, .Get, "/event/counter", EVENT, COUNTER)`. The path
+/// may hold `{id}` and other names, which [[Context.id]] and [[Context.parent_id]] read.
+pub fn route(mut b: http.RouterBuilder, method: http.Method, path: str, resource: u32, custom: u32) fails { http.RouteConflict }
+    requires resource <= MAX_RESOURCE && custom <= MAX_CUSTOM
+{
+    b.add(method, path, resource * STRIDE + CUSTOM + custom)?
+}
+
 /// Makes `/` the index of `resource`.
 pub fn root(mut b: http.RouterBuilder, resource: u32) fails { http.RouteConflict }
     requires resource <= MAX_RESOURCE
@@ -104,6 +119,8 @@ pub struct Context {
     pub host: str,
     priv ids: Vec<str>,
     priv form: Vec<(str, str)>,
+    priv query: Vec<(str, str)>,
+    priv body: str,
 }
 
 /// The id at the end of the path.
@@ -124,6 +141,12 @@ priv fn id_from_end(c: Context, back: u64) -> i64 fails { std.NotFound } {
 
 /// A field of the submitted form, or `""`.
 pub fn Context.field(c: Context, name: str) -> str { http.Form.get_cloned(c.form, name) ?? "" }
+
+/// A parameter of the URL's `?query`, or `""`.
+pub fn Context.query(c: Context, name: str) -> str { http.Form.get_cloned(c.query, name) ?? "" }
+
+/// The request's body as text, for one that isn't a form, such as JSON.
+pub fn Context.body(c: Context) -> str { c.body.clone() }
 
 /// Answers with a page that has shown `c.notice`, so that it isn't shown again.
 pub fn Context.page(c: Context, move body: http.SafeHtml) -> http.Response {
@@ -178,7 +201,9 @@ pub layer App: http.App needs { Site, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn context(req: http.Request) -> Context fails { std.NotFound } {
-    let form = http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "")
+    let body = std.bytes.to_str(req.body_bytes()) ?? ""
+    let form = http.Form.parse(body)
+    let query = http.Form.parse(http.query_text(req.rx.view_of(), req.head))
     let route = req.route_id % STRIDE
     let action: Action = match route {
         INDEX | INDEX_JSON | ROOT => .Index,
@@ -188,6 +213,7 @@ priv fn context(req: http.Request) -> Context fails { std.NotFound } {
         EDIT => .Edit,
         PATCH | PUT => .Update,
         DELETE => .Destroy,
+        r if r >= CUSTOM => .Custom(r - CUSTOM),
         _ => match http.Form.get_cloned(form, "_method") ?? "" {
             "patch" | "put" if route != POST_DELETE => .Update,
             "delete" if route != POST_PATCH => .Destroy,
@@ -206,6 +232,8 @@ priv fn context(req: http.Request) -> Context fails { std.NotFound } {
         host: (req.header("Host") ?? "localhost").clone(),
         ids,
         form,
+        query,
+        body: body.clone(),
     }
 }
 

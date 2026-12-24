@@ -1,4 +1,7 @@
-/// Action Cable: Rails' WebSocket protocol for live updates (`actioncable-v1-json`).
+/// Live updates over a WebSocket, in one of two protocols: Action Cable, Rails' own
+/// (`actioncable-v1-json`), or that of the `turbo_cable` gem, which showcase uses: plain stream names,
+/// `{"type":"subscribe","stream":...}`, and broadcasts that other processes on this machine POST to
+/// `/_broadcast`.
 ///
 /// `http` hands over each upgraded socket and is then done with it, so [[CableHub.run]] looks after
 /// them all in a task of its own. Actions reach it through [[Cable]]. Only Turbo's stream channel
@@ -9,10 +12,17 @@
 namespace red
 
 priv const CABLE: u32 = 0xFFFF_0001
+priv const BROADCAST: u32 = 0xFFFF_0004
 priv const PROTOCOL: str = "actioncable-v1-json"
+
+/// Which WebSocket protocol pages speak.
+@derive(Copy, Eq, Show)
+pub enum CableProtocol { ActionCable, TurboCable }
 
 /// Action Cable's client reconnects after 6 seconds without one.
 priv const PING_NS: u64 = 3_000_000_000
+/// `turbo_cable`'s client waits as long as it takes; this only keeps proxies from closing the socket.
+priv const TURBO_PING_NS: u64 = 30_000_000_000
 /// How long a browser may take none of what is waiting for it.
 priv const STALL_NS: u64 = 30_000_000_000
 priv const MAX_CLIENTS: u64 = 4_096
@@ -25,6 +35,8 @@ priv const MAX_FRAME: u64 = 16_384
 pub shareable service Cable {
     /// `topic` with proof that this server wrote it, for a page to subscribe with.
     fn sign(topic: str) -> str
+    /// Which protocol pages speak.
+    fn protocol() -> CableProtocol
     /// Sends `message` to every page subscribed to `topic`.
     fn broadcast(topic: str, message: str)
     /// Takes over a socket that has just become a WebSocket.
@@ -33,31 +45,37 @@ pub shareable service Cable {
 
 pub layer Cable.Live(hub: CableHub): Cable needs { std.sys.Net } {
     fn sign(topic: str) -> str { sign_topic(hub.secret, topic) }
+    fn protocol() -> CableProtocol { hub.protocol }
     fn broadcast(topic: str, message: str) { hub.broadcast(topic, message) }
     fn adopt(move conn: http.DetachedConn) { hub.adopt(move conn) }
 }
 
-/// Adds `/cable` to the app; `http.App` answers everything else.
-pub layer ActionCable: http.Exchange needs { http.App, Cable } {
+/// Adds `/cable`, and for `turbo_cable` also `/_broadcast`, to the app; `http.App` answers everything
+/// else.
+pub layer CableRoutes: http.Exchange needs { http.App, Cable } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, "/cable", CABLE)?
+        if Cable.protocol() is .TurboCable { b.add(.Post, "/_broadcast", BROADCAST)? }
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id == BROADCAST { return .Reply(relay(req)) }
         if req.route_id != CABLE || !(req.method() is .Get) { return .Reply(http.App.handle(mut req)) }
+        let turbo = Cable.protocol() is .TurboCable
         if !asks_for(req, "Upgrade", "websocket") || !asks_for(req, "Connection", "upgrade") {
             return .Reply(http.Response.status(404))
         }
         // Browsers let any site open a WebSocket here, and always say which one it was.
         if !from_this_site(req) { return .Reply(http.Response.status(403)) }
         let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
-        if accept == "" || (req.header("Sec-WebSocket-Version") ?? "") != "13" || !asks_for(req, "Sec-WebSocket-Protocol", PROTOCOL) {
+        if accept == "" || (req.header("Sec-WebSocket-Version") ?? "") != "13" || (!turbo && !asks_for(req, "Sec-WebSocket-Protocol", PROTOCOL)) {
             return .Reply(http.Response.status(400))
         }
         try {
             let head = http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?
-            .Upgrade { head: head.with_header("Sec-WebSocket-Accept", accept)?.with_header("Sec-WebSocket-Protocol", PROTOCOL)? }
+            let head = head.with_header("Sec-WebSocket-Accept", accept)?
+            if turbo { .Upgrade { head } } else { .Upgrade { head: head.with_header("Sec-WebSocket-Protocol", PROTOCOL)? } }
         } catch { _ => .Reply(http.Response.status(500)) }
     }
 
@@ -65,6 +83,18 @@ pub layer ActionCable: http.Exchange needs { http.App, Cable } {
         Cable.adopt(move conn)
         .None
     }
+}
+
+@derive(std.Json)
+priv struct Relayed { stream: str, data: str }
+
+/// `turbo_cable`'s broadcast endpoint: `{"stream": ..., "data": ...}` from another process, such as
+/// Rails. It has no address check of its own (`http.Request` doesn't say where a request came from),
+/// so it relies on the server listening only on this machine, as [[serve]] does.
+priv fn relay(req: http.Request) -> http.Response needs { Cable } {
+    let msg = std.json.decode_bytes<Relayed>(req.body_bytes()) ?? return http.Response.text(400, "Bad request")
+    Cable.broadcast(msg.stream, msg.data)
+    http.Response.text(200, "OK")
 }
 
 /// Whether the comma-separated header `name` lists `want`.
@@ -117,17 +147,24 @@ priv struct CableInbox {
 /// The mailbox between the app and the task that owns the sockets.
 pub struct CableHub {
     priv secret: str,
+    priv protocol: CableProtocol,
     priv inbox: std.sync.Shared<std.sync.Mutex<CableInbox>>,
 }
 
-pub fn CableHub.new(secret: str) -> CableHub {
+/// A hub for Action Cable, signing topics with `secret`.
+pub fn CableHub.new(secret: str) -> CableHub { new_hub(secret, .ActionCable) }
+
+/// A hub for the `turbo_cable` gem's protocol, whose stream names aren't signed.
+pub fn CableHub.turbo_cable() -> CableHub { new_hub("", .TurboCable) }
+
+priv fn new_hub(secret: str, protocol: CableProtocol) -> CableHub {
     let inbox = CableInbox { sockets: [], messages: [], waker: .None, stopping: false, ended: false }
-    CableHub { secret: secret.clone(), inbox: std.sync.Shared.new_mutex<CableInbox>(move inbox) }
+    CableHub { secret: secret.clone(), protocol, inbox: std.sync.Shared.new_mutex<CableInbox>(move inbox) }
 }
 
 /// Frees the hub. Call it once `run` has returned.
 pub fn CableHub.release(move hub: CableHub) {
-    let CableHub { secret: _, inbox } = move hub
+    let CableHub { secret: _, protocol: _, inbox } = move hub
     std.sync.Shared.release_mutex_with<CableInbox>(move inbox, |move box: CableInbox| {
         let CableInbox { sockets: _, messages: _, waker, stopping: _, ended: _ } = move box
         if move waker is .Some(w) { w.release() }
@@ -203,7 +240,9 @@ pub fn CableHub.run(hub: CableHub) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 
     let events: Vec<std.sys.PollEvent> = []
     let next_id: u64 = 0
-    let ping_at = std.sys.Clock.now() + PING_NS
+    let turbo = hub.protocol is .TurboCable
+    let ping_ns = if turbo { TURBO_PING_NS } else { PING_NS }
+    let ping_at = std.sys.Clock.now() + ping_ns
     loop {
         let before = std.sys.Clock.now()
         std.sys.Poll.wait(mut poller, mut events, .Some(if ping_at > before { ping_at - before } else { 0 }))?
@@ -211,7 +250,7 @@ pub fn CableHub.run(hub: CableHub) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 
         for ev in events {
             if clients.find_index(|c| c.id == ev.token.raw) is .Some(i) {
-                if ev.readable || ev.hangup || ev.error { clients[i].receive(hub.secret) }
+                if ev.readable || ev.hangup || ev.error { clients[i].receive(hub.secret, turbo) }
             }
         }
 
@@ -224,22 +263,23 @@ pub fn CableHub.run(hub: CableHub) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
             next_id += 1
             std.sys.Net.set_nonblocking(client.fd, true) ?? { client.gone = true }
             std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: client.id }, std.sys.Interest.of(.Readable)) ?? { client.gone = true }
-            client.send("{\"type\":\"welcome\"}")
-            client.read_frames(hub.secret)
+            if !turbo { client.send("{\"type\":\"welcome\"}") }
+            client.read_frames(hub.secret, turbo)
             clients.push(move client)
         }
         for (topic, message) in messages {
             let json = std.json.encode(message)
-            for i in 0..clients.len() { clients[i].deliver(topic, json) }
+            for i in 0..clients.len() { clients[i].deliver(topic, json, turbo) }
         }
         if now >= ping_at {
             let seconds = std.sys.Clock.wall().ns / 1_000_000_000
-            for i in 0..clients.len() { clients[i].send("{\"type\":\"ping\",\"message\":$seconds}") }
-            ping_at = now + PING_NS
+            let ping = if turbo { "{\"type\":\"ping\"}" } else { "{\"type\":\"ping\",\"message\":$seconds}" }
+            for i in 0..clients.len() { clients[i].send(ping) }
+            ping_at = now + ping_ns
         }
         if stopping || std.tasks.scope_cancelled() {
             for i in 0..clients.len() {
-                clients[i].send("{\"type\":\"disconnect\",\"reason\":\"server_restart\",\"reconnect\":true}")
+                if !turbo { clients[i].send("{\"type\":\"disconnect\",\"reason\":\"server_restart\",\"reconnect\":true}") }
                 clients[i].close_with(1001)
                 clients[i].flush(now)
             }
@@ -298,24 +338,29 @@ priv fn CableClient.close_with(mut c: CableClient, code: u16) {
 }
 
 /// Queues `message` (as JSON) once for each of this browser's subscriptions to `topic`.
-priv fn CableClient.deliver(mut c: CableClient, topic: str, message: str) {
+priv fn CableClient.deliver(mut c: CableClient, topic: str, message: str, turbo: bool) {
     let frames: Vec<str> = []
     for (identifier, t) in c.topics {
-        if t == topic { frames.push("{\"identifier\":$identifier,\"message\":$message}") }
+        if t != topic { continue }
+        if turbo {
+            frames.push("{\"type\":\"message\",\"stream\":$identifier,\"data\":$message}")
+        } else {
+            frames.push("{\"identifier\":$identifier,\"message\":$message}")
+        }
     }
     for f in frames { c.send(f) }
 }
 
-priv fn CableClient.receive(mut c: CableClient, secret: str) needs { std.sys.Net } {
+priv fn CableClient.receive(mut c: CableClient, secret: str, turbo: bool) needs { std.sys.Net } {
     if c.closing || c.gone { c.gone = true; return }
     try {
         if std.sys.Net.recv_upto(c.fd, mut c.rx, MAX_FRAME)? == 0 { c.gone = true }
     } catch { e => if !(e.kind is .WouldBlock) && !e.is_interrupted() { c.gone = true } }
-    c.read_frames(secret)
+    c.read_frames(secret, turbo)
 }
 
 /// Acts on every complete frame received so far.
-priv fn CableClient.read_frames(mut c: CableClient, secret: str) {
+priv fn CableClient.read_frames(mut c: CableClient, secret: str, turbo: bool) {
     while !c.closing && !c.gone {
         match http.ws_decode_frame(c.rx.view_of(), MAX_FRAME) {
             .Incomplete => return,
@@ -326,7 +371,10 @@ priv fn CableClient.read_frames(mut c: CableClient, secret: str) {
                 // Browsers must mask what they send, and have no reason to split a short command.
                 if !frame.masked || !frame.fin { c.close_with(1002); return }
                 match frame.opcode {
-                    http.WS_OPCODE_TEXT => c.obey(std.text.from_utf8_slice(frame.payload) ?? "", secret),
+                    http.WS_OPCODE_TEXT => {
+                        let text = std.text.from_utf8_slice(frame.payload) ?? ""
+                        if turbo { c.obey_turbo(text) } else { c.obey(text, secret) }
+                    }
                     http.WS_OPCODE_PING => http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PONG, frame.payload, .None),
                     http.WS_OPCODE_PONG => (),
                     http.WS_OPCODE_CLOSE => c.close_with(1000),
@@ -351,6 +399,23 @@ priv fn CableClient.obey(mut c: CableClient, text: str, secret: str) {
         } else {
             c.send("{\"identifier\":$identifier,\"type\":\"reject_subscription\"}")
         }
+    }
+}
+
+@derive(std.Json)
+priv struct TurboCommand { type: str, stream: str = "" }
+
+/// `turbo_cable`'s subscribe and unsubscribe. Its stream names are plain, so any page may listen
+/// to any stream, as with the gem.
+priv fn CableClient.obey_turbo(mut c: CableClient, text: str) {
+    let cmd = std.json.decode<TurboCommand>(text) ?? return
+    let stream = std.json.encode(cmd.stream)
+    if cmd.type == "unsubscribe" {
+        c.topics.retain(|t| t.0 != stream)
+    } else if cmd.type == "subscribe" {
+        if c.topics.any(|t| t.0 == stream) || c.topics.len() >= MAX_TOPICS { return }
+        c.send("{\"type\":\"subscribed\",\"stream\":$stream}")
+        c.topics.push((stream, cmd.stream.clone()))
     }
 }
 

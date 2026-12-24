@@ -43,7 +43,7 @@ priv layer Nothing: http.App {
 test "a browser subscribes, gets broadcasts, unsubscribes, and is told of the shutdown" {
     let hub = CableHub.new(SECRET)
     defer hub.release()
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, http.LiteralLookup, Cable.Live(hub), Nothing, ActionCable } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, http.LiteralLookup, Cable.Live(hub), Nothing, CableRoutes } {
         let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50 })?
         defer handle.release()
         let port = handle.port()
@@ -110,5 +110,61 @@ test "a browser subscribes, gets broadcasts, unsubscribes, and is told of the sh
                 "refused 403",
             ]
         }
+    }
+}
+
+priv fn turbo(kind: str, stream: str) -> str { "{\"type\":\"$kind\",\"stream\":${std.json.encode(stream)}}" }
+
+test "a turbo_cable page subscribes by name and gets broadcasts" {
+    let hub = CableHub.turbo_cable()
+    defer hub.release()
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, http.LiteralLookup, Cable.Live(hub), Nothing, CableRoutes } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50 })?
+        defer handle.release()
+        let port = handle.port()
+        let origin = "http://127.0.0.1:$port"
+        let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+        scope {
+            let live = fork { (try hub.run()) is .Ok(_) }
+            let browser = fork {
+                defer hub.stop()
+                defer handle.shutdown()
+                // The gem's client asks for no subprotocol, and isn't welcomed.
+                let c = http.WsConn.connect("ws://127.0.0.1:$port/cable", [("Origin", origin.clone())], .None, dial)?
+                defer c.abort()
+                c.send_text(turbo("subscribe", "current-heat-demo"), std.sys.Clock.now() + WAIT_NS)?
+                let got: Vec<str> = [next_text(mut c)?]
+                Cable.broadcast("other", "not for this page")
+                Cable.broadcast("current-heat-demo", "<span id=\"current-heat\">\"12\"</span>")
+                got.push(next_text(mut c)?)
+                c.send_text(turbo("unsubscribe", "current-heat-demo"), std.sys.Clock.now() + WAIT_NS)?
+                c.send_text(turbo("subscribe", "last"), std.sys.Clock.now() + WAIT_NS)?
+                let _ = next_text(mut c)?
+                Cable.broadcast("current-heat-demo", "too late")
+                hub.stop()
+                got.push(next_text(mut c)?)
+                got
+            }
+            let served = try { server.run()?; true } catch { _ => false }
+            let looped = live.join_ok()
+            let got: Vec<str> = match browser.join() {
+                .Ok(lines) => lines
+                .Err { .. } => { let none: Vec<str> = ["the browser task failed"]; none }
+            }
+            assert served && looped
+            assert got == [
+                "{\"type\":\"subscribed\",\"stream\":\"current-heat-demo\"}",
+                "{\"type\":\"message\",\"stream\":\"current-heat-demo\",\"data\":\"<span id=\\\"current-heat\\\">\\\"12\\\"</span>\"}",
+                "closed",
+            ]
+        }
+    }
+}
+
+test "turbo_cable pages are marked with the plain stream name" {
+    let hub = CableHub.turbo_cable()
+    defer hub.release()
+    provide { std.sys.Host, Cable.Live(hub) } {
+        assert turbo_stream_from("current-heat-demo").as_str() == "<div data-turbo-stream=\"true\" data-streams=\"current-heat-demo\" style=\"display: none;\"></div>"
     }
 }

@@ -89,3 +89,30 @@ test "changes to a live model are broadcast to its topic" {
         ]
     }
 }
+
+/// A table another program made, with a column named after an SQL keyword.
+@derive(sql.Row, Model, Eq, Show)
+@red.Model(table: "heats", order: "number, id")
+struct Heat {
+    id: i64,
+    number: f64,
+    order: i64,
+    scratched: bool,
+    ballroom: Option<str>,
+    back: Option<i64>,
+    category: str,
+}
+
+test "read-only fields come from columns a draft never sets" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("""
+            CREATE TABLE heats(id INTEGER PRIMARY KEY, number FLOAT, "order" INTEGER, scratched BOOLEAN, ballroom VARCHAR, back INTEGER, category VARCHAR, created_at TEXT, updated_at TEXT);
+            INSERT INTO heats VALUES(1, 12.5, 3, 1, 'A', NULL, 'Closed', 'x', 'x'), (2, 2.0, 1, 0, NULL, 101, 'Open', 'x', 'x')
+            """)?
+        let heats = Heat.all()?
+        assert heats.map({ h => h.id }) == [2, 1]
+        assert heats[1] == Heat { id: 1, number: 12.5, order: 3, scratched: true, ballroom: .Some("A"), back: .None, category: "Closed" }
+        assert heats[0].back == .Some(101) && heats[0].ballroom is .None && !heats[0].scratched
+        assert Heat.draft_of(heats[0]).category == "Open"
+    }
+}

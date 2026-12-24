@@ -59,6 +59,7 @@ priv fn articles(c: red.Context) -> http.Response needs { red.Cable, sql.Db, std
             red.broadcast_removed<Comment>(gone)
             red.redirect("/articles", "Article was successfully destroyed.")
         }
+        .Custom(_) => fail std.NotFound {},
     }
 }
 

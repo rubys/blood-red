@@ -1,9 +1,13 @@
 /// Turbo Streams: changes sent to open pages over [[Cable]].
 namespace red
 
-/// Subscribes the page it's on to `topic`, for as long as the page is open. The topic is signed, so
-/// a page can only listen to what the server gave it.
+/// Subscribes the page it's on to `topic`, for as long as the page is open. With Action Cable the
+/// topic is signed, so a page can only listen to what the server gave it; `turbo_cable` marks the
+/// page with the plain name, as the gem's `turbo_stream_from` does.
 pub fn turbo_stream_from(topic: str) -> http.SafeHtml needs { Cable } {
+    if Cable.protocol() is .TurboCable {
+        return html"<div data-turbo-stream=\"true\" data-streams=\"$topic\" style=\"display: none;\"></div>"
+    }
     html"<turbo-cable-stream-source channel=\"Turbo::StreamsChannel\" signed-stream-name=\"${Cable.sign(topic)}\"></turbo-cable-stream-source>"
 }
 
@@ -32,6 +36,7 @@ pub layer Cable.Log: Cable, Sent {
     let log: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new<Vec<(str, str)>>([])
 
     fn sign(topic: str) -> str { "signed:$topic" }
+    fn protocol() -> CableProtocol { .ActionCable }
     fn broadcast(topic: str, message: str) {
         log.with(|mut l: Vec<(str, str)>| { l.push((topic.clone(), message.clone())) })
     }

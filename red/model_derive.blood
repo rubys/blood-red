@@ -2,7 +2,9 @@
 namespace red
 
 @derive(Copy, Eq)
-priv enum FieldKind { Id, Time, Text, Parent, Count }
+/// `Data` is a column that is read but not set through a draft: any `i64`, `f64`, `bool` or
+/// `Option` of one of those or of `str` that has no other role.
+priv enum FieldKind { Id, Time, Text, Parent, Count, Data }
 
 priv struct Planned {
     name: str,
@@ -59,6 +61,25 @@ priv fn is_type(s: std.meta.Schema, ty: std.meta.Ty, text: bool) -> bool {
     }
 }
 
+/// A type a read-only column can have: `i64`, `f64`, `bool`, or `Option` of one of those or of `str`.
+priv fn is_data(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            args.len() == 1 && std.meta.def_info(s, def).path == "std.Option" && (is_plain(s, args[0]) || s.types[args[0].id] is std.meta.TyNode.Str)
+        }
+        _ => is_plain(s, ty),
+    }
+}
+
+priv fn is_plain(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match s.types[ty.id] {
+        std.meta.TyNode.Bool => true,
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.I64 } => true,
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.F64 } => true,
+        _ => false,
+    }
+}
+
 priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, key_table: str, mut columns: str) -> Planned fails { std.meta.Refused } {
     for a in f.attrs {
         if a.key == "table" || a.key == "order" || a.key == "broadcasts_to" || a.key == "inserts_by" {
@@ -79,12 +100,16 @@ priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, key_table: str, mut co
         .Parent
     } else if f.name == "created_at" || f.name == "updated_at" {
         .Time
-    } else {
+    } else if is_type(s, f.ty, true) {
         .Text
+    } else if is_data(s, f.ty) {
+        .Data
+    } else {
+        fail refuse(f.name, "a red.Model field must be str, i64, f64, bool, or an Option of one")
     }
     let text = kind is .Text | .Time
-    if !is_type(s, f.ty, text) {
-        fail refuse(f.name, if text { "red.Model fields a person sets must be str so far" } else { "this red.Model field must be i64" })
+    if !(kind is .Data) && !is_type(s, f.ty, text) {
+        fail refuse(f.name, if text { "created_at and updated_at must be str" } else { "this red.Model field must be i64" })
     }
     if (presence || min_length != 0) && !(kind is .Text) { fail refuse(f.name, "only a field a person sets can be validated") }
     if !columns.is_empty() { columns.push(", ") }
@@ -93,7 +118,8 @@ priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, key_table: str, mut co
         if parts.len() != 2 || !is_name(parts[0]) || !is_name(parts[1]) { fail refuse(f.name, "count_of must look like `comments.article_id`") }
         columns.push("(SELECT count(*) FROM ${parts[0]} WHERE $count = $key_table.id) AS ")
     }
-    columns.push(f.name)
+    // Quoted, because showcase-style schemas have columns named `order`.
+    columns.push("\"${f.name}\"")
     Planned { name: f.name.clone(), kind, presence, min_length: min_length.to_u64() }
 }
 

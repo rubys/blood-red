@@ -38,7 +38,7 @@ priv fn secret_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fa
 
 /// Serves the app, with live updates at `/cable`, until Ctrl-C or `SIGTERM`.
 pub fn serve(config: Config, hub: CableHub) needs { std.sys.Host, std.tasks.Tasks, http.App, Cable } fails { std.sys.IoError, http.RouteConflict } {
-    provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, ActionCable } {
+    provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, CableRoutes } {
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: config.port })?
