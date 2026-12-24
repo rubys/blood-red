@@ -1,0 +1,293 @@
+/// Compile-time `@derive(red.Model)` implementation.
+namespace red
+
+@derive(Copy, Eq)
+priv enum FieldKind { Id, Time, Text, Parent, Count }
+
+priv struct Planned {
+    name: str,
+    kind: FieldKind,
+    presence: bool,
+    min_length: u64,
+}
+
+priv struct ModelPlan {
+    owner: str,
+    key: str,
+    table: str,
+    order: str,
+    inserts_by: str,
+    columns: str,
+    fields: Vec<Planned>,
+    /// `broadcasts_to` around its `{field}`; without a field, all of it is in `before`.
+    topic_before: str,
+    topic_field: str,
+    topic_after: str,
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// Lowercase words joined by `_`, which is safe unquoted in SQL.
+priv fn is_name(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0 || !std.text.is_ascii_alpha(bytes[0]) { return false }
+    for b in bytes {
+        if !(b >= 97 && b <= 122) && !std.text.is_ascii_digit(b) && b != 95 { return false }
+    }
+    true
+}
+
+/// `BlogPost` as `blog_post`.
+priv fn snake(name: str) -> str {
+    let out = ""
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 65 && b <= 90 && i > 0 { out.push("_") }
+        if b < 128 { std.text.push_byte(mut out, std.text.ascii_lower(b)) }
+    }
+    out
+}
+
+priv fn is_type(s: std.meta.Schema, ty: std.meta.Ty, text: bool) -> bool {
+    match s.types[ty.id] {
+        std.meta.TyNode.Str => text,
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.I64 } => !text,
+        _ => false,
+    }
+}
+
+priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, key_table: str, mut columns: str) -> Planned fails { std.meta.Refused } {
+    for a in f.attrs {
+        if a.key == "table" || a.key == "order" || a.key == "broadcasts_to" || a.key == "inserts_by" {
+            fail refuse(f.name, "`${a.key}` goes on the struct")
+        }
+    }
+    if !is_name(f.name) { fail refuse(f.name, "a red.Model field is a column, so it needs a lowercase name") }
+    let presence = std.meta.attr_bool(f.attrs, "presence")?
+    let min_length = std.meta.attr_int(f.attrs, "min_length", 0)?
+    if min_length < 0 { fail refuse(f.name, "min_length can't be negative") }
+    let parent = std.meta.attr_bool(f.attrs, "belongs_to")?
+    let count = std.meta.attr_str(f.attrs, "count_of", "")?
+    let kind: FieldKind = if f.name == "id" {
+        .Id
+    } else if count != "" {
+        .Count
+    } else if parent {
+        .Parent
+    } else if f.name == "created_at" || f.name == "updated_at" {
+        .Time
+    } else {
+        .Text
+    }
+    let text = kind is .Text | .Time
+    if !is_type(s, f.ty, text) {
+        fail refuse(f.name, if text { "red.Model fields a person sets must be str so far" } else { "this red.Model field must be i64" })
+    }
+    if (presence || min_length != 0) && !(kind is .Text) { fail refuse(f.name, "only a field a person sets can be validated") }
+    if !columns.is_empty() { columns.push(", ") }
+    if kind is .Count {
+        let parts = count.split(".")
+        if parts.len() != 2 || !is_name(parts[0]) || !is_name(parts[1]) { fail refuse(f.name, "count_of must look like `comments.article_id`") }
+        columns.push("(SELECT count(*) FROM ${parts[0]} WHERE $count = $key_table.id) AS ")
+    }
+    columns.push(f.name)
+    Planned { name: f.name.clone(), kind, presence, min_length: min_length.to_u64() }
+}
+
+priv fn plan_model(s: std.meta.Schema) -> ModelPlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { linear: false, fields: source } = info.shape else {
+        fail refuse("", "red.Model can only be derived for a plain struct")
+    }
+    if info.type_args.len() != 0 { fail refuse("", "red.Model doesn't support generic structs") }
+    let attrs = std.meta.def_attrs(s, s.target)
+    for a in attrs {
+        if a.key == "presence" || a.key == "min_length" || a.key == "belongs_to" || a.key == "count_of" {
+            fail refuse("", "`${a.key}` goes on a field")
+        }
+    }
+    let table = std.meta.attr_str(attrs, "table", "")?
+    if !is_name(table) { fail refuse("", "red.Model needs `@red.Model(table: \"...\")` with a lowercase name") }
+    let columns = ""
+    let fields: Vec<Planned> = []
+    for f in source { fields.push(plan_field(s, f, table, mut columns)?) }
+    if !fields.any({ f => f.kind is .Id }) { fail refuse("", "red.Model needs an `id: i64` field") }
+    if fields.filter({ f => f.kind is .Parent }).len() > 1 { fail refuse("", "red.Model supports one belongs_to field so far") }
+    let inserts_by = std.meta.attr_str(attrs, "inserts_by", "append")?
+    if inserts_by != "append" && inserts_by != "prepend" { fail refuse("", "inserts_by must be `append` or `prepend`") }
+
+    let topic = std.meta.attr_str(attrs, "broadcasts_to", "")?
+    let before = topic.clone()
+    let field = ""
+    let after = ""
+    if topic.contains("{") {
+        let halves = topic.split("{")
+        let rest = halves[1].split("}")
+        if halves.len() != 2 || rest.len() != 2 { fail refuse("", "broadcasts_to can hold one `{field}`") }
+        before = halves[0].clone()
+        field = rest[0].clone()
+        after = rest[1].clone()
+        if !fields.any({ f => f.name == field && (f.kind is .Id | .Parent) }) {
+            fail refuse("", "`{$field}` in broadcasts_to must be `id` or a belongs_to field")
+        }
+    }
+    ModelPlan {
+        owner: info.name.clone(),
+        key: snake(info.name),
+        table,
+        order: std.meta.attr_str(attrs, "order", "id")?,
+        inserts_by,
+        columns,
+        fields,
+        topic_before: before,
+        topic_field: field,
+        topic_after: after,
+    }
+}
+
+priv fn param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+priv fn named(mut b: std.meta.Builder, def: std.meta.Def, args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: args.clone() })
+}
+
+priv fn use_of(s: std.meta.Schema, path: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, path)? }
+
+priv fn add(mut items: Vec<std.meta.Item>, m: ModelPlan, name: str, params: Vec<std.meta.ParamSig>, ret: std.meta.Ty, needs: Vec<std.meta.Ty>, body: std.meta.Expr) {
+    items.push(std.meta.Item.Fn {
+        name: "${m.owner}.$name",
+        params: params.clone(),
+        return_type: ret,
+        needs: needs.clone(),
+        overflow: std.meta.OverflowMode.Default,
+        body,
+    })
+}
+
+/// `[draft.title, draft.body]`, copied.
+priv fn values_of(mut b: std.meta.Builder, text: std.meta.Def, fields: Vec<Planned>, draft: std.meta.Expr) -> std.meta.Expr {
+    let list: Vec<std.meta.Expr> = []
+    for f in fields { list.push(quote { $text($draft.$(f.name)) }) }
+    quote { [..$list] }
+}
+
+priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let m = plan_model(s)?
+    let b = std.meta.builder(s)
+    let i64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.I64 })
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let row = named(mut b, s.target, [])
+    let rows = named(mut b, use_of(s, "std.Vec")?, [row])
+    let error = named(mut b, use_of(s, "red.FieldError")?, [])
+    let errors = named(mut b, use_of(s, "std.Vec")?, [error])
+    let saved = named(mut b, use_of(s, "std.Result")?, [row, errors])
+    let context = named(mut b, use_of(s, "red.Context")?, [])
+    let db = named(mut b, use_of(s, "sql.Db")?, [])
+    let clock = named(mut b, use_of(s, "std.sys.Clock")?, [])
+    let cable = named(mut b, use_of(s, "red.Cable")?, [])
+    // The first item below.
+    let draft = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
+    let draft_def = std.meta.emitted_def(0)
+
+    let live = m.topic_before != "" || m.topic_field != ""
+    let reads: Vec<std.meta.Ty> = [db]
+    let writes: Vec<std.meta.Ty> = if live { [db, clock, cable] } else { [db, clock] }
+    let removes: Vec<std.meta.Ty> = if live { [db, cable] } else { [db] }
+    let items: Vec<std.meta.Item> = []
+    let texts = m.fields.filter { f => f.kind is .Text }
+    let parents = m.fields.filter { f => f.kind is .Parent }
+
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let text = use_of(s, "red.internal.text")?
+    let blank = std.meta.str_lit(mut b, "")
+
+    // Draft, and the ways to make one.
+    let slots: Vec<std.meta.StructField> = []
+    let from_form: Vec<std.meta.FieldInit> = []
+    let from_row: Vec<std.meta.FieldInit> = []
+    for f in texts {
+        slots.push(std.meta.StructField { name: f.name.clone(), ty: str_ty, default: .Some(blank) })
+        let input = "${m.key}[${f.name}]"
+        from_form.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(use_of(s, "red.internal.param")?)($p0, $input) } })
+        from_row.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $text($p0.$(f.name)) } })
+    }
+    items.push(std.meta.Item.Struct { name: "${m.owner}.Draft", fields: slots })
+    add(mut items, m, "params", [param("c", context)], draft, [], quote { $draft_def { ..$from_form } })
+    add(mut items, m, "draft_of", [param("row", row)], draft, [], quote { $draft_def { ..$from_row } })
+
+    // Reading.
+    let all: std.meta.Expr = quote { $(use_of(s, "red.internal.all")?)::<$row>() }
+    add(mut items, m, "all", [], rows, reads, quote { $all? })
+    let find: std.meta.Expr = quote { $(use_of(s, "red.internal.find")?)::<$row>($p0) }
+    add(mut items, m, "find", [param("id", i64_ty)], row, reads, quote { $find? })
+
+    // Writing. `create` takes the parents' ids first.
+    let checked = values_of(mut b, text, texts, p0)
+    add(mut items, m, "validate", [param("draft", draft)], errors, [], quote { $(use_of(s, "red.internal.validate")?)::<$row>($checked) })
+
+    let create_params: Vec<std.meta.ParamSig> = []
+    let columns: Vec<std.meta.Expr> = []
+    let ids: Vec<std.meta.Expr> = []
+    for i in 0..parents.len() {
+        create_params.push(param(parents[i].name, i64_ty))
+        columns.push(std.meta.str_lit(mut b, parents[i].name))
+        ids.push(std.meta.param(mut b, i.to_u32()))
+    }
+    create_params.push(param("draft", draft))
+    let created_from = std.meta.param(mut b, parents.len().to_u32())
+    let created_values = values_of(mut b, text, texts, created_from)
+    let create: std.meta.Expr = quote { $(use_of(s, "red.internal.create")?)::<$row>([..$columns], [..$ids], $created_values) }
+    let updated_values = values_of(mut b, text, texts, p1)
+    let update: std.meta.Expr = quote { $(use_of(s, "red.internal.update")?)::<$row>($p0, $updated_values) }
+    let update_params: Vec<std.meta.ParamSig> = [param("id", i64_ty), param("draft", draft)]
+    if live {
+        add(mut items, m, "create", create_params, saved, writes, quote { $(use_of(s, "red.internal.created")?)::<$row>($create?) })
+        add(mut items, m, "update", update_params, saved, writes, quote { $(use_of(s, "red.internal.updated")?)::<$row>($update?) })
+        let destroy: std.meta.Expr = quote { $(use_of(s, "red.internal.destroyed")?)::<$row>($p0) }
+        add(mut items, m, "destroy", [param("row", row)], unit, removes, quote { $destroy? })
+    } else {
+        add(mut items, m, "create", create_params, saved, writes, quote { $create? })
+        add(mut items, m, "update", update_params, saved, writes, quote { $update? })
+        let destroy: std.meta.Expr = quote { $(use_of(s, "red.internal.destroy")?)::<$row>($p0) }
+        add(mut items, m, "destroy", [param("row", row)], unit, removes, quote { $destroy? })
+    }
+
+    // The trait.
+    let rules: Vec<std.meta.Expr> = []
+    for f in texts {
+        let least = std.meta.u64_lit(mut b, f.min_length)
+        rules.push(quote { $(use_of(s, "red.Rule")?) { field: $(f.name), presence: $(f.presence), min_length: $least } })
+    }
+    let topic: std.meta.Expr = if m.topic_field == "" {
+        std.meta.str_lit(mut b, m.topic_before)
+    } else {
+        quote { $(use_of(s, "red.internal.topic")?)($(m.topic_before), $p0.$(m.topic_field), $(m.topic_after)) }
+    }
+    let fns: Vec<std.meta.ImplFn> = []
+    let parent = if parents.is_empty() { "" } else { parents[0].name.clone() }
+    for (name, value) in [("table", m.table), ("key", m.key), ("columns", m.columns), ("order", m.order), ("inserts_by", m.inserts_by), ("parent", parent)] {
+        fns.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: std.meta.str_lit(mut b, value) })
+    }
+    fns.push(std.meta.ImplFn { name: "rules", overflow: .Default, body: quote { [..$rules] } })
+    fns.push(std.meta.ImplFn { name: "id_of", overflow: .Default, body: quote { $p0.id } })
+    fns.push(std.meta.ImplFn { name: "topic", overflow: .Default, body: topic })
+    items.push(std.meta.Item.Impl { trait_def: s.trait_def, self_type: row, fns })
+    std.meta.items(b, items)
+}
+
+/// Deriver entry point referenced by `@deriver(red.derive_model, ...)` on `red.Model`.
+@budget(max_steps: 2000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_model(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

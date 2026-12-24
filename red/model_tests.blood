@@ -1,0 +1,91 @@
+/// A model that is not shown live, and one that belongs to it.
+namespace red
+
+@derive(sql.Row, Model, Eq, Show)
+@red.Model(table: "teams")
+struct Team {
+    id: i64,
+    @red.Model(presence: true, min_length: 3) name: str,
+    motto: str,
+    created_at: str,
+    updated_at: str,
+    @red.Model(count_of: "team_members.team_id") size: i64,
+}
+
+@derive(sql.Row, Model, Eq, Show)
+@red.Model(table: "team_members", order: "name", broadcasts_to: "team_{team_id}", inserts_by: "prepend")
+struct TeamMember {
+    id: i64,
+    @red.Model(belongs_to: true) team_id: i64,
+    name: str,
+}
+
+impl Partial for TeamMember {
+    fn render(m: Self) -> http.SafeHtml { html"<i>${m.name}</i>" }
+}
+
+priv fn create_tables() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT NOT NULL, motto TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE team_members(id INTEGER PRIMARY KEY, team_id INTEGER NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)
+        """)?
+}
+
+test "a model is created, found, updated and destroyed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_tables()?
+        let .Ok(made) = Team.create(Team.Draft { name: "Reds", motto: "'); DROP TABLE teams; --" })? else { assert false; return }
+        assert made == Team { id: 1, name: "Reds", motto: "'); DROP TABLE teams; --", created_at: "1970-01-01 00:00:00.000000", updated_at: "1970-01-01 00:00:00.000000", size: 0 }
+        assert Team.draft_of(made).motto == made.motto
+
+        assert Team.update(1, Team.Draft { name: "Blues" })? is .Ok(_)
+        let now = Team.find(1)?
+        assert now.name == "Blues" && now.motto == ""
+        let missing: Option<Result<Team, Vec<FieldError>>> = try Team.update(9, Team.Draft { name: "Blues" })
+        assert missing is .None
+
+        Team.destroy(now)?
+        assert Team.all()?.is_empty()
+        let gone: Option<Team> = try Team.find(1)
+        assert gone is .None
+    }
+}
+
+test "an invalid model is not stored" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_tables()?
+        let .Err(errors) = Team.create(Team.Draft { name: "  " })? else { assert false; return }
+        assert errors.map({ e => e.sentence() }) == ["Name can't be blank", "Name is too short (minimum is 3 characters)"]
+        assert Team.validate(Team.Draft { name: "été" }).is_empty()
+        assert Team.all()?.is_empty()
+    }
+}
+
+test "rows are looked up through their parent, and only theirs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Cable.Log } {
+        create_tables()?
+        for name in ["Reds", "Blues"] { let _ = Team.create(Team.Draft { name: name.clone() })? }
+        for name in ["Zoe", "Amy"] { let _ = TeamMember.create(1, TeamMember.Draft { name: name.clone() })? }
+        assert children<TeamMember>(1)?.map({ m => m.name.clone() }) == ["Amy", "Zoe"]
+        assert children<TeamMember>(2)?.is_empty()
+        assert child<TeamMember>(1, 2)?.name == "Amy"
+        let other: Option<TeamMember> = try child<TeamMember>(2, 2)
+        assert other is .None
+        assert (try children<Team>(1)) is .Err(_)
+        assert Team.find(1)?.size == 2
+    }
+}
+
+test "changes to a live model are broadcast to its topic" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Cable.Log } {
+        create_tables()?
+        let .Ok(m) = TeamMember.create(7, TeamMember.Draft { name: "<Al>" })? else { assert false; return }
+        let _ = TeamMember.update(m.id, TeamMember.Draft { name: "Bo" })?
+        TeamMember.destroy(m)?
+        assert Sent.take() == [
+            ("team_7", "<turbo-stream action=\"prepend\" target=\"team_members\"><template><i>&lt;Al&gt;</i></template></turbo-stream>"),
+            ("team_7", "<turbo-stream action=\"replace\" target=\"team_member_1\"><template><i>Bo</i></template></turbo-stream>"),
+            ("team_7", "<turbo-stream action=\"remove\" target=\"team_member_1\"></turbo-stream>"),
+        ]
+    }
+}

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Builds the Blood and Rails blogs in bench/work, with the same rows in each. Replaces bench/work.
+set -eu
+cd "$(dirname "$0")/.."
+blood=${BLOOD:-blood}
+work=$PWD/bench/work
+rm -rf "$work"
+mkdir -p "$work/blood"
+cp -R package.lock workspace.blood html red examples "$work/blood/"
+rm -rf "$work/blood/examples/blog/reference/rails-blog" "$work"/blood/examples/blog/storage/*
+
+openssl rand -hex 64 > "$work/key"
+(cd "$work" && "$work/blood/examples/blog/reference/create-blog" rails-blog)
+cd "$work/rails-blog"
+# Rails leaves these paths for you to fill in.
+sed -i.bak 's|# database: path/to/persistent/|database: |' config/database.yml && rm config/database.yml.bak
+export RAILS_ENV=production SECRET_KEY_BASE="$(cat "$work/key")"
+bin/rails db:prepare
+[ "$(sqlite3 storage/production.sqlite3 'select count(*) from articles')" != 0 ] || bin/rails db:seed
+bin/rails assets:precompile
+
+cd "$work/blood"
+"$blood" build blog.main -o examples/blog/bin/blog
+cd examples/blog
+PORT=4399 bin/blog & server=$!      # creates the tables
+trap 'kill $server 2>/dev/null || true' EXIT
+until curl -fs -o /dev/null localhost:4399/articles; do kill -0 $server; sleep 0.1; done
+kill $server; wait $server || true
+mkdir -p reference/rails-blog/storage
+sqlite3 "$work/rails-blog/storage/production.sqlite3" "vacuum into 'reference/rails-blog/storage/development.sqlite3'"
+bin/copy-rails-rows storage/app.sqlite3
+echo "ready: $(sqlite3 storage/app.sqlite3 "select count(*) || ' articles' from articles") in each"

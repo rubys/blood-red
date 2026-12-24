@@ -1,0 +1,398 @@
+/// Action Cable: Rails' WebSocket protocol for live updates (`actioncable-v1-json`).
+///
+/// `http` hands over each upgraded socket and is then done with it, so [[CableHub.run]] looks after
+/// them all in a task of its own. Actions reach it through [[Cable]]. Only Turbo's stream channel
+/// exists: pages subscribe to topics this server signed, and get what is broadcast to them.
+///
+/// The hub is in memory, so a broadcast reaches only browsers connected to this process, and a page
+/// that was disconnected isn't sent what it missed.
+namespace red
+
+priv const CABLE: u32 = 0xFFFF_0001
+priv const PROTOCOL: str = "actioncable-v1-json"
+
+/// Action Cable's client reconnects after 6 seconds without one.
+priv const PING_NS: u64 = 3_000_000_000
+/// How long a browser may take none of what is waiting for it.
+priv const STALL_NS: u64 = 30_000_000_000
+priv const MAX_CLIENTS: u64 = 4_096
+priv const MAX_TOPICS: u64 = 64
+priv const MAX_WAITING: u64 = 1_048_576
+/// Browsers only send short commands.
+priv const MAX_FRAME: u64 = 16_384
+
+/// What the rest of the app sees of Action Cable.
+pub shareable service Cable {
+    /// `topic` with proof that this server wrote it, for a page to subscribe with.
+    fn sign(topic: str) -> str
+    /// Sends `message` to every page subscribed to `topic`.
+    fn broadcast(topic: str, message: str)
+    /// Takes over a socket that has just become a WebSocket.
+    fn adopt(move conn: http.DetachedConn)
+}
+
+pub layer Cable.Live(hub: CableHub): Cable needs { std.sys.Net } {
+    fn sign(topic: str) -> str { sign_topic(hub.secret, topic) }
+    fn broadcast(topic: str, message: str) { hub.broadcast(topic, message) }
+    fn adopt(move conn: http.DetachedConn) { hub.adopt(move conn) }
+}
+
+/// Adds `/cable` to the app; `http.App` answers everything else.
+pub layer ActionCable: http.Exchange needs { http.App, Cable } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/cable", CABLE)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id != CABLE || !(req.method() is .Get) { return .Reply(http.App.handle(mut req)) }
+        if !asks_for(req, "Upgrade", "websocket") || !asks_for(req, "Connection", "upgrade") {
+            return .Reply(http.Response.status(404))
+        }
+        // Browsers let any site open a WebSocket here, and always say which one it was.
+        if !from_this_site(req) { return .Reply(http.Response.status(403)) }
+        let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+        if accept == "" || (req.header("Sec-WebSocket-Version") ?? "") != "13" || !asks_for(req, "Sec-WebSocket-Protocol", PROTOCOL) {
+            return .Reply(http.Response.status(400))
+        }
+        try {
+            let head = http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?
+            .Upgrade { head: head.with_header("Sec-WebSocket-Accept", accept)?.with_header("Sec-WebSocket-Protocol", PROTOCOL)? }
+        } catch { _ => .Reply(http.Response.status(500)) }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        Cable.adopt(move conn)
+        .None
+    }
+}
+
+/// Whether the comma-separated header `name` lists `want`.
+priv fn asks_for(req: http.Request, name: str, want: str) -> bool {
+    for item in (req.header(name) ?? "").split(",") {
+        if std.text.eq_ignore_ascii_case(item.trim(), want) { return true }
+    }
+    false
+}
+
+priv fn from_this_site(req: http.Request) -> bool {
+    let origin = req.header("Origin") ?? ""
+    let host = req.header("Host") ?? ""
+    host != "" && (origin == "http://$host" || origin == "https://$host")
+}
+
+/// `topic` as Rails' `signed_stream_name` writes it: base64 of its JSON, `--`, and an HMAC.
+pub fn sign_topic(secret: str, topic: str) -> str {
+    let data = std.enc.base64_str(std.json.encode(topic), .Standard)
+    "$data--${std.enc.hex_32(topic_mac(secret, data))}"
+}
+
+/// The topic in `signed`, if [[sign_topic]] wrote it with the same secret.
+pub fn verified_topic(secret: str, signed: str) -> Option<str> {
+    let parts = signed.split("--")
+    if parts.len() != 2 { return .None }
+    if !std.crypto.ct_eq(std.enc.hex_32(topic_mac(secret, parts[0])), parts[1]) { return .None }
+    let json = std.enc.base64_decode_vec(parts[0], .Standard) ?? return .None
+    (try std.json.decode_bytes<str>(json)).ok()
+}
+
+priv fn topic_mac(secret: str, data: str) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update("signed_stream_name:")
+    mac.update(data)
+    mac.finish()
+}
+
+/// What arrives for [[CableHub.run]] from other tasks.
+priv struct CableInbox {
+    sockets: Vec<(i32, std.bytes.Bytes)>,
+    messages: Vec<(str, str)>,
+    /// Set while `run` is looking after sockets. What arrives sooner waits for it.
+    waker: Option<std.sys.Waker>,
+    stopping: bool,
+    /// `run` has ended, so nothing will be looked after any more.
+    ended: bool,
+}
+
+/// The mailbox between the app and the task that owns the sockets.
+pub struct CableHub {
+    priv secret: str,
+    priv inbox: std.sync.Shared<std.sync.Mutex<CableInbox>>,
+}
+
+pub fn CableHub.new(secret: str) -> CableHub {
+    let inbox = CableInbox { sockets: [], messages: [], waker: .None, stopping: false, ended: false }
+    CableHub { secret: secret.clone(), inbox: std.sync.Shared.new_mutex<CableInbox>(move inbox) }
+}
+
+/// Frees the hub. Call it once `run` has returned.
+pub fn CableHub.release(move hub: CableHub) {
+    let CableHub { secret: _, inbox } = move hub
+    std.sync.Shared.release_mutex_with<CableInbox>(move inbox, |move box: CableInbox| {
+        let CableInbox { sockets: _, messages: _, waker, stopping: _, ended: _ } = move box
+        if move waker is .Some(w) { w.release() }
+    })
+}
+
+priv fn CableHub.broadcast(hub: CableHub, topic: str, message: str) {
+    hub.inbox.with_mutex(|mut box: CableInbox| {
+        if box.ended { return }
+        box.messages.push((topic.clone(), message.clone()))
+        if box.waker is .Some(w) { w.wake() }
+    })
+}
+
+priv fn CableHub.adopt(hub: CableHub, move conn: http.DetachedConn) needs { std.sys.Net } {
+    let (_, fd, early) = conn.into_raw()
+    let taken = hub.inbox.with_mutex(|mut box: CableInbox| -> bool {
+        if box.ended { return false }
+        box.sockets.push((fd, early.clone()))
+        if box.waker is .Some(w) { w.wake() }
+        true
+    })
+    if !taken { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+
+/// Makes `run` say goodbye to every browser and return.
+pub fn CableHub.stop(hub: CableHub) {
+    hub.inbox.with_mutex(|mut box: CableInbox| {
+        box.stopping = true
+        if box.waker is .Some(w) { w.wake() }
+    })
+}
+
+/// One browser's WebSocket.
+priv linear struct CableClient {
+    id: u64,
+    fd: std.os.Fd,
+    /// Each subscription's identifier, already as JSON, and its topic.
+    topics: Vec<(str, str)>,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    /// When the browser last took some of `tx`, or `tx` was last empty.
+    moved_ns: u64,
+    watching_write: bool,
+    /// Close once `tx` is sent.
+    closing: bool,
+    /// Close now.
+    gone: bool,
+}
+
+@derive(std.Json)
+priv struct CableCommand { command: str, identifier: str }
+
+@derive(std.Json)
+priv struct StreamIdentifier { channel: str, signed_stream_name: str }
+
+/// Looks after every adopted socket until [[CableHub.stop]], or until its task is cancelled.
+pub fn CableHub.run(hub: CableHub) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let waker: Option<std.sys.Waker> = .Some(poller.waker(std.sys.WAKE_TOKEN)?)
+    let old = hub.inbox.with_mutex(|mut box: CableInbox| -> Option<std.sys.Waker> {
+        let old = std.mem.replace(mut box.waker, move waker)
+        if box.waker is .Some(w) { w.wake() }
+        old
+    })
+    if move old is .Some(w) { w.release() }
+
+    let clients: Vec<CableClient> = Vec.new_linear()
+    defer clients.drain_with(|move c: CableClient| { close_client(move c) })
+    // Nothing may be left for a loop that has ended.
+    defer hub.retire()
+
+    let events: Vec<std.sys.PollEvent> = []
+    let next_id: u64 = 0
+    let ping_at = std.sys.Clock.now() + PING_NS
+    loop {
+        let before = std.sys.Clock.now()
+        std.sys.Poll.wait(mut poller, mut events, .Some(if ping_at > before { ping_at - before } else { 0 }))?
+        let now = std.sys.Clock.now()
+
+        for ev in events {
+            if clients.find_index(|c| c.id == ev.token.raw) is .Some(i) {
+                if ev.readable || ev.hangup || ev.error { clients[i].receive(hub.secret) }
+            }
+        }
+
+        let (sockets, messages, stopping) = hub.take_inbox()
+        for (fd, early) in sockets {
+            let client = CableClient {
+                id: next_id, fd: std.os.from_raw(fd), topics: [], rx: early.clone(), tx: std.bytes.Bytes.new(),
+                moved_ns: now, watching_write: false, closing: false, gone: clients.len() >= MAX_CLIENTS,
+            }
+            next_id += 1
+            std.sys.Net.set_nonblocking(client.fd, true) ?? { client.gone = true }
+            std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: client.id }, std.sys.Interest.of(.Readable)) ?? { client.gone = true }
+            client.send("{\"type\":\"welcome\"}")
+            client.read_frames(hub.secret)
+            clients.push(move client)
+        }
+        for (topic, message) in messages {
+            let json = std.json.encode(message)
+            for i in 0..clients.len() { clients[i].deliver(topic, json) }
+        }
+        if now >= ping_at {
+            let seconds = std.sys.Clock.wall().ns / 1_000_000_000
+            for i in 0..clients.len() { clients[i].send("{\"type\":\"ping\",\"message\":$seconds}") }
+            ping_at = now + PING_NS
+        }
+        if stopping || std.tasks.scope_cancelled() {
+            for i in 0..clients.len() {
+                clients[i].send("{\"type\":\"disconnect\",\"reason\":\"server_restart\",\"reconnect\":true}")
+                clients[i].close_with(1001)
+                clients[i].flush(now)
+            }
+            return
+        }
+
+        let i: u64 = 0
+        while i < clients.len() {
+            clients[i].flush(now)
+            if clients[i].is_finished(now) {
+                let c = clients.swap_remove(i) ?? break
+                std.sys.Poll.deregister(mut poller, c.fd.borrow().raw_fd()) ?? ()
+                close_client(move c)
+            } else {
+                clients[i].watch(mut poller)
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn CableHub.take_inbox(hub: CableHub) -> (Vec<(i32, std.bytes.Bytes)>, Vec<(str, str)>, bool) {
+    hub.inbox.with_mutex(|mut box: CableInbox| {
+        (std.mem.replace(mut box.sockets, []), std.mem.replace(mut box.messages, []), box.stopping)
+    })
+}
+
+/// Refuses sockets from now on, and closes those that were waiting.
+priv fn CableHub.retire(hub: CableHub) needs { std.sys.Net } {
+    let waker = hub.inbox.with_mutex(|mut box: CableInbox| -> Option<std.sys.Waker> {
+        box.ended = true
+        std.mem.replace(mut box.waker, .None)
+    })
+    if move waker is .Some(w) { w.release() }
+    let (sockets, _, _) = hub.take_inbox()
+    for (fd, _) in sockets { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn close_client(move c: CableClient) needs { std.sys.Net } {
+    let CableClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Queues one text message.
+priv fn CableClient.send(mut c: CableClient, text: str) {
+    if c.closing || c.gone { return }
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_TEXT, text, .None)
+}
+
+/// Queues a close frame with status `code`, after which nothing more is read or sent.
+priv fn CableClient.close_with(mut c: CableClient, code: u16) {
+    if c.closing || c.gone { return }
+    let status = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_CLOSE, status, .None)
+    c.closing = true
+}
+
+/// Queues `message` (as JSON) once for each of this browser's subscriptions to `topic`.
+priv fn CableClient.deliver(mut c: CableClient, topic: str, message: str) {
+    let frames: Vec<str> = []
+    for (identifier, t) in c.topics {
+        if t == topic { frames.push("{\"identifier\":$identifier,\"message\":$message}") }
+    }
+    for f in frames { c.send(f) }
+}
+
+priv fn CableClient.receive(mut c: CableClient, secret: str) needs { std.sys.Net } {
+    if c.closing || c.gone { c.gone = true; return }
+    try {
+        if std.sys.Net.recv_upto(c.fd, mut c.rx, MAX_FRAME)? == 0 { c.gone = true }
+    } catch { e => if !(e.kind is .WouldBlock) && !e.is_interrupted() { c.gone = true } }
+    c.read_frames(secret)
+}
+
+/// Acts on every complete frame received so far.
+priv fn CableClient.read_frames(mut c: CableClient, secret: str) {
+    while !c.closing && !c.gone {
+        match http.ws_decode_frame(c.rx.view_of(), MAX_FRAME) {
+            .Incomplete => return,
+            .TooLarge { .. } => c.close_with(1009),
+            .Malformed => c.close_with(1002),
+            .Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                // Browsers must mask what they send, and have no reason to split a short command.
+                if !frame.masked || !frame.fin { c.close_with(1002); return }
+                match frame.opcode {
+                    http.WS_OPCODE_TEXT => c.obey(std.text.from_utf8_slice(frame.payload) ?? "", secret),
+                    http.WS_OPCODE_PING => http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PONG, frame.payload, .None),
+                    http.WS_OPCODE_PONG => (),
+                    http.WS_OPCODE_CLOSE => c.close_with(1000),
+                    _ => c.close_with(1003),
+                }
+            }
+        }
+    }
+}
+
+/// Carries out a subscribe or unsubscribe. Anything else is ignored, as Rails does.
+priv fn CableClient.obey(mut c: CableClient, text: str, secret: str) {
+    let cmd = std.json.decode<CableCommand>(text) ?? return
+    let identifier = std.json.encode(cmd.identifier)
+    if cmd.command == "unsubscribe" {
+        c.topics.retain(|t| t.0 != identifier)
+    } else if cmd.command == "subscribe" {
+        if c.topics.any(|t| t.0 == identifier) { return }
+        if c.topics.len() < MAX_TOPICS && topic_of(cmd.identifier, secret) is .Some(topic) {
+            c.send("{\"identifier\":$identifier,\"type\":\"confirm_subscription\"}")
+            c.topics.push((identifier, topic))
+        } else {
+            c.send("{\"identifier\":$identifier,\"type\":\"reject_subscription\"}")
+        }
+    }
+}
+
+priv fn topic_of(identifier: str, secret: str) -> Option<str> {
+    let id = std.json.decode<StreamIdentifier>(identifier) ?? return .None
+    if id.channel != "Turbo::StreamsChannel" { return .None }
+    verified_topic(secret, id.signed_stream_name)
+}
+
+/// Sends as much of `tx` as the socket takes.
+priv fn CableClient.flush(mut c: CableClient, now: u64) needs { std.sys.Net } {
+    if c.gone { return }
+    while c.tx.len() > 0 {
+        let sent = try std.sys.Net.send_from(c.fd, c.tx, 0)
+        match sent {
+            .Ok(n) => {
+                c.tx.consume(n)
+                c.moved_ns = now
+                if n == 0 { return }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { c.gone = true }
+                return
+            }
+        }
+    }
+    c.moved_ns = now
+}
+
+/// Whether to drop this browser: it left, or it isn't keeping up. It reconnects if it's alive.
+priv fn CableClient.is_finished(c: CableClient, now: u64) -> bool {
+    c.gone || (c.closing && c.tx.len() == 0) || c.tx.len() > MAX_WAITING || now - c.moved_ns > STALL_NS
+}
+
+/// Asks to hear when the socket can take more, only while something is waiting.
+priv fn CableClient.watch(mut c: CableClient, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let want = c.tx.len() > 0
+    if want == c.watching_write { return }
+    let interest = std.sys.Interest.of(.Readable)
+    if want { interest = interest.with(.Writable) }
+    try {
+        std.sys.Poll.modify(mut poller, c.fd.borrow().raw_fd(), std.sys.Token { raw: c.id }, interest)?
+        c.watching_write = want
+    } catch { _ => c.gone = true }
+}

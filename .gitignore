@@ -1,0 +1,7 @@
+.blood/
+bench/work/
+examples/blog/bin/blog
+examples/blog/storage/*
+!examples/blog/storage/.keep
+examples/blog/reference/rails-blog/
+examples/blog/reference/create.log

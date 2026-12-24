@@ -1,0 +1,103 @@
+/// Routes and the actions behind them.
+namespace blog
+
+priv const ARTICLES: u32 = 1
+priv const COMMENTS: u32 = 2
+
+pub layer Blog: red.Site needs { red.Cable, sql.Db, std.sys.Clock } {
+    fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        red.root(mut b, ARTICLES)?
+        red.resources(mut b, ARTICLES, "articles", json: true)?
+        red.resources(mut b, COMMENTS, "comments", only: [.Create, .Destroy], under: "articles")?
+    }
+
+    fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
+        match c.resource {
+            ARTICLES => articles(c)?,
+            COMMENTS => comments(c)?,
+            _ => fail std.NotFound {},
+        }
+    }
+
+    fn error_page(title: str, text: str) -> http.SafeHtml { message_page(title, text) }
+}
+
+priv fn articles(c: red.Context) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    match c.action {
+        .Index if c.json => http.Response.json(200, Article.all()?.map { a => article_json(a, c.host) }),
+        .Index => c.page(articles_index(Article.all()?, c.notice)),
+        .Show => {
+            let a = Article.find(c.id()?)?
+            if c.json { return http.Response.json(200, article_json(a, c.host)) }
+            c.page(article_show(a, red.children<Comment>(a.id)?, c.notice))
+        }
+        .New => http.Response.html(200, article_new(Article.Draft {}, [])),
+        .Create => {
+            let draft = Article.params(c)
+            match Article.create(draft)? {
+                .Ok(a) => red.redirect("/articles/${a.id}", "Article was successfully created."),
+                .Err(errors) => http.Response.html(422, article_new(draft, errors)),
+            }
+        }
+        .Edit => {
+            let a = Article.find(c.id()?)?
+            http.Response.html(200, article_edit(a.id, Article.draft_of(a), []))
+        }
+        .Update => {
+            let id = Article.find(c.id()?)?.id
+            let draft = Article.params(c)
+            match Article.update(id, draft)? {
+                .Ok(_) => red.redirect("/articles/$id", "Article was successfully updated."),
+                .Err(errors) => http.Response.html(422, article_edit(id, draft, errors)),
+            }
+        }
+        .Destroy => {
+            let a = Article.find(c.id()?)?
+            // The database deletes the comments along with their article.
+            let gone = red.children<Comment>(a.id)?
+            Article.destroy(a)?
+            red.broadcast_removed<Comment>(gone)
+            red.redirect("/articles", "Article was successfully destroyed.")
+        }
+    }
+}
+
+priv fn comments(c: red.Context) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let article_id = Article.find(c.parent_id()?)?.id
+    let notice = match c.action {
+        .Create => match Comment.create(article_id, Comment.params(c))? {
+            .Ok(_) => "Comment was successfully created.",
+            // Like the Rails views, the page shows notices only, so a refused comment says nothing.
+            .Err(_) => return red.redirect("/articles/$article_id"),
+        },
+        .Destroy => {
+            Comment.destroy(red.child<Comment>(article_id, c.id()?)?)?
+            "Comment was successfully deleted."
+        }
+        _ => fail std.NotFound {},
+    }
+    // The index shows how many comments each article has.
+    red.refresh<Article>(article_id)?
+    red.redirect("/articles/$article_id", notice)
+}
+
+@derive(std.Json)
+priv struct ArticleJson {
+    id: i64,
+    title: str,
+    body: str,
+    created_at: str,
+    updated_at: str,
+    url: str,
+}
+
+priv fn article_json(a: Article, host: str) -> ArticleJson {
+    ArticleJson {
+        id: a.id,
+        title: a.title.clone(),
+        body: a.body.clone(),
+        created_at: red.json_time(a.created_at),
+        updated_at: red.json_time(a.updated_at),
+        url: "http://$host/articles/${a.id}.json",
+    }
+}

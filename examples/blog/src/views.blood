@@ -1,0 +1,208 @@
+/// The pages, matching the DOM of the Rails views they come from.
+namespace blog
+
+priv const GRAY: str = "rounded-md px-3.5 py-2.5 bg-gray-100 hover:bg-gray-50 inline-block font-medium"
+
+priv fn layout(title: str, body: http.SafeHtml) -> http.SafeHtml {
+    html"""
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <title>$title</title>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="application-name" content="Rails Blog">
+        <meta name="mobile-web-app-capable" content="yes">
+
+        <link rel="icon" href="/icon.png" type="image/png">
+        <link rel="icon" href="/icon.svg" type="image/svg+xml">
+        <link rel="apple-touch-icon" href="/icon.png">
+
+        <link rel="stylesheet" href="/assets/tailwind.css" data-turbo-track="reload">
+        <script type="module" src="/assets/turbo.min.js" data-turbo-track="reload"></script>
+      </head>
+
+      <body>
+        <main class="container mx-auto mt-28 px-5 flex flex-col">
+          $body
+        </main>
+      </body>
+    </html>
+    """
+}
+
+priv fn notice_html(notice: str) -> http.SafeHtml {
+    if notice.is_empty() { return html.empty() }
+    html"""
+    <p class="py-2 px-3 bg-green-50 mb-5 text-green-500 font-medium rounded-md inline-block" id="notice">$notice</p>
+    """
+}
+
+pub fn articles_index(articles: Vec<Article>, notice: str) -> http.SafeHtml needs { red.Cable } {
+    let list = if articles.is_empty() {
+        html"<p class=\"text-center my-10\">No articles found.</p>"
+    } else {
+        html"${articles.map { a => article_card(a) }}"
+    }
+    layout("Articles", html"""
+        ${red.turbo_stream_from("articles")}
+        <div class="w-full">
+          ${notice_html(notice)}
+          <div class="flex justify-between items-center">
+            <h1 class="font-bold text-4xl">Articles</h1>
+            ${red.link_to("New article", "/articles/new", "rounded-md px-3.5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white block font-medium")}
+          </div>
+
+          <div id="articles" class="min-w-full divide-y divide-gray-200 space-y-5">
+              $list
+          </div>
+        </div>
+        """)
+}
+
+/// One article in the list, with its own id so it can be replaced on its own.
+pub fn article_card(a: Article) -> http.SafeHtml {
+    html"""
+    <div id="article_${a.id}" class="flex flex-col sm:flex-row justify-between items-center pb-5 sm:pb-0">
+      <div class="p-4 border rounded mb-4 flex-grow">
+        <h2 class="text-xl font-bold">
+          ${red.link_to(a.title, "/articles/${a.id}", "text-blue-600 hover:underline")}
+          <span id="comments_count_article_${a.id}" class="text-gray-500 text-sm font-normal ml-2">
+            (${red.pluralize(a.comments_count, "comment")})
+          </span>
+        </h2>
+        <p class="text-gray-700 mt-2">${red.truncate(a.body, 100)}</p>
+      </div>
+      <div class="w-full sm:w-auto flex flex-col sm:flex-row space-x-2 space-y-2">
+        ${red.link_to("Show", "/articles/${a.id}", "w-full sm:w-auto text-center $GRAY")}
+        ${red.link_to("Edit", "/articles/${a.id}/edit", "w-full sm:w-auto text-center $GRAY")}
+        ${red.delete_button("Destroy", "/articles/${a.id}", "w-full sm:w-auto rounded-md px-3.5 py-2.5 text-white bg-red-600 hover:bg-red-500 font-medium cursor-pointer")}
+      </div>
+    </div>
+    """
+}
+
+pub fn article_show(a: Article, comments: Vec<Comment>, notice: str) -> http.SafeHtml needs { red.Cable } {
+    layout("Showing article", html"""
+        <div class="md:w-2/3 w-full">
+          ${notice_html(notice)}
+          <h1 class="font-bold text-4xl">${a.title}</h1>
+
+          <div class="my-4">
+            <p class="text-gray-700">${a.body}</p>
+          </div>
+
+          ${red.link_to("Edit this article", "/articles/${a.id}/edit", "w-full sm:w-auto text-center $GRAY")}
+          ${red.link_to("Back to articles", "/articles", "w-full sm:w-auto text-center mt-2 sm:mt-0 sm:ml-2 $GRAY")}
+          ${red.delete_button("Destroy this article", "/articles/${a.id}", "w-full rounded-md px-3.5 py-2.5 text-white bg-red-600 hover:bg-red-500 font-medium cursor-pointer", "sm:inline-block mt-2 sm:mt-0 sm:ml-2")}
+        </div>
+
+        <hr class="my-8">
+
+        <h2 class="text-xl font-bold mb-4">Comments</h2>
+
+        ${red.turbo_stream_from("article_${a.id}_comments")}
+
+        <div id="comments" class="space-y-4 mb-8">
+          ${comments.map { c => comment_card(c) }}
+        </div>
+
+        <h3 class="text-lg font-semibold mb-2">Add a Comment</h3>
+
+        <form class="space-y-4" action="/articles/${a.id}/comments" accept-charset="UTF-8" method="post">
+          <div>
+            <label class="block font-medium" for="comment_commenter">Commenter</label>
+            <input class="block w-full border rounded p-2" type="text" name="comment[commenter]" id="comment_commenter">
+          </div>
+          <div>
+            <label class="block font-medium" for="comment_body">Body</label>
+            <textarea rows="3" class="block w-full border rounded p-2" name="comment[body]" id="comment_body"></textarea>
+          </div>
+          <input type="submit" name="commit" value="Add Comment" class="bg-blue-600 text-white px-4 py-2 rounded" data-disable-with="Add Comment">
+        </form>
+        """)
+}
+
+pub fn comment_card(c: Comment) -> http.SafeHtml {
+    html"""
+    <div id="comment_${c.id}" class="p-4 bg-gray-50 rounded">
+      <p class="font-semibold">${c.commenter}</p>
+      <p class="text-gray-700">${c.body}</p>
+      ${red.delete_button("Delete", "/articles/${c.article_id}/comments/${c.id}", "text-red-600 text-sm mt-2")}
+    </div>
+    """
+}
+
+pub fn article_new(f: Article.Draft, errors: Vec<red.FieldError>) -> http.SafeHtml {
+    layout("New article", html"""
+        <div class="md:w-2/3 w-full">
+          <h1 class="font-bold text-4xl">New article</h1>
+
+          ${article_form("/articles", html.empty(), "Create Article", f, errors)}
+
+          ${red.link_to("Back to articles", "/articles", "w-full sm:w-auto text-center mt-2 sm:mt-0 sm:ml-2 $GRAY")}
+        </div>
+        """)
+}
+
+pub fn article_edit(id: i64, f: Article.Draft, errors: Vec<red.FieldError>) -> http.SafeHtml {
+    let patch = html"<input type=\"hidden\" name=\"_method\" value=\"patch\">"
+    layout("Editing article", html"""
+        <div class="md:w-2/3 w-full">
+          <h1 class="font-bold text-4xl">Editing article</h1>
+
+          ${article_form("/articles/$id", patch, "Update Article", f, errors)}
+
+          ${red.link_to("Show this article", "/articles/$id", "w-full sm:w-auto text-center mt-2 sm:mt-0 sm:ml-2 $GRAY")}
+          ${red.link_to("Back to articles", "/articles", "w-full sm:w-auto text-center mt-2 sm:mt-0 sm:ml-2 $GRAY")}
+        </div>
+        """)
+}
+
+priv fn error_summary(errors: Vec<red.FieldError>) -> http.SafeHtml {
+    if errors.is_empty() { return html.empty() }
+    html"""
+    <div id="error_explanation" class="bg-red-50 text-red-500 px-3 py-2 font-medium rounded-md mt-3">
+      <h2>${red.pluralize(errors.len().to_i64(), "error")} prohibited this article from being saved:</h2>
+
+      <ul class="list-disc ml-6">
+        ${errors.map { e => html"<li>${e.sentence()}</li>" }}
+      </ul>
+    </div>
+    """
+}
+
+priv fn field_class(bad: bool) -> str {
+    let tail = if bad { "border-red-400 focus:outline-red-600" } else { "border-gray-400 focus:outline-blue-600" }
+    "block shadow-sm rounded-md border px-3 py-2 mt-2 w-full $tail"
+}
+
+priv fn article_form(action: str, method_field: http.SafeHtml, submit: str, f: Article.Draft, errors: Vec<red.FieldError>) -> http.SafeHtml {
+    let bad_title = errors.any { e => e.field == "title" }
+    let bad_body = errors.any { e => e.field == "body" }
+    // A form nobody has filled in yet has no `value`, as in Rails.
+    let value = if f.title.is_empty() && errors.is_empty() { html.empty() } else { html" value=\"${f.title}\"" }
+    // The parser drops one newline after `<textarea>`, so a body that starts with one keeps it.
+    html"""
+    <form class="contents" action="$action" accept-charset="UTF-8" method="post">$method_field
+      ${error_summary(errors)}
+      <div class="my-5">
+        ${red.field_wrapper(errors, "title", html"<label for=\"article_title\">Title</label>")}
+        ${red.field_wrapper(errors, "title", html"<input class=\"${field_class(bad_title)}\" type=\"text\"$value name=\"article[title]\" id=\"article_title\">")}
+      </div>
+
+      <div class="my-5">
+        ${red.field_wrapper(errors, "body", html"<label for=\"article_body\">Body</label>")}
+        ${red.field_wrapper(errors, "body", html"<textarea rows=\"4\" class=\"${field_class(bad_body)}\" name=\"article[body]\" id=\"article_body\">\n${f.body}</textarea>")}
+      </div>
+
+      <div class="inline">
+        <input type="submit" name="commit" value="$submit" class="w-full sm:w-auto rounded-md px-3.5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white inline-block font-medium cursor-pointer" data-disable-with="$submit">
+      </div>
+    </form>
+    """
+}
+
+pub fn message_page(title: str, text: str) -> http.SafeHtml {
+    layout(title, html"<h1 class=\"font-bold text-4xl\">$title</h1><p class=\"my-4\">$text</p>")
+}

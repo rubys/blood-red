@@ -1,0 +1,52 @@
+/// `html"..."` and `html"""..."""`: markup literals whose interpolated values are escaped.
+///
+/// A `str` is escaped for text and for quoted attributes, so always quote attributes. It is not
+/// made safe as a URL, script or style: put only paths your app builds in `href` and `action`.
+/// An `http.SafeHtml`, or a `Vec` of them, goes in as it stands.
+namespace html
+
+/// A value that can appear inside an `html"..."` literal.
+pub trait ToHtml {
+    fn write(x: Self, mut out: http.HtmlBuf)
+}
+
+impl ToHtml for str {
+    fn write(x: str, mut out: http.HtmlBuf) { out.text(x) }
+}
+
+impl ToHtml for i64 {
+    fn write(x: i64, mut out: http.HtmlBuf) { out.i64(x) }
+}
+
+impl ToHtml for http.SafeHtml {
+    fn write(x: http.SafeHtml, mut out: http.HtmlBuf) { out.raw(x.as_str()) }
+}
+
+impl ToHtml for Vec<http.SafeHtml> {
+    fn write(x: Vec<http.SafeHtml>, mut out: http.HtmlBuf) {
+        for part in x { out.raw(part.as_str()) }
+    }
+}
+
+pub struct Builder {
+    priv buf: http.HtmlBuf
+}
+
+@interpolator
+pub fn begin(_holes: u64, static_bytes: u64) -> Builder {
+    Builder { buf: http.HtmlBuf.with_capacity(static_bytes) }
+}
+
+pub fn Builder.lit(mut b: Builder, s: str) { b.buf.raw(s) }
+
+pub fn Builder.val<T: ToHtml>(mut b: Builder, x: T) {
+    ToHtml.write(x, mut b.buf)
+}
+
+pub fn Builder.finish(move b: Builder) -> http.SafeHtml {
+    let Builder { buf } = move b
+    buf.finish()
+}
+
+/// Markup with nothing in it.
+pub fn empty() -> http.SafeHtml { html"" }

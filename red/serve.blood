@@ -1,0 +1,56 @@
+/// Settings from the environment, and the server loop.
+namespace red
+
+pub struct Config {
+    pub port: u16,
+    /// The SQLite file.
+    pub database: str,
+    /// Signs the topics pages subscribe to.
+    pub secret: str,
+}
+
+/// `PORT` (3000), `DATABASE` (`storage/app.sqlite3`) and `SECRET_KEY_BASE`, or else a secret made up
+/// once and kept in `storage/secret_key`.
+pub fn Config.from_env() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("storage")?
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000
+    if port > 65_535 { fail std.sys.io(.Invalid, "PORT must be at most 65535") }
+    Config {
+        port: port.to_u16(),
+        database: std.sys.Env.var("DATABASE") ?? "storage/app.sqlite3",
+        secret: secret_key()?,
+    }
+}
+
+/// It outlives the process so that pages which are open across a restart can reconnect.
+priv fn secret_key() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let given = std.sys.Env.var("SECRET_KEY_BASE") ?? ""
+    if given != "" { return given }
+    let path = "storage/secret_key"
+    let kept = std.sys.Fs.read_text(path) ?? ""
+    if kept.len >= 64 { return kept }
+    let bytes = std.sys.Random.bytes(48) ?? fail std.sys.io(.Invalid, "no random bytes for storage/secret_key")
+    let made = std.enc.base64_str(bytes, .Standard)
+    // A new file is readable only by its owner.
+    std.sys.write_text(path, made)?
+    made
+}
+
+/// Serves the app, with live updates at `/cable`, until Ctrl-C or `SIGTERM`.
+pub fn serve(config: Config, hub: CableHub) needs { std.sys.Host, std.tasks.Tasks, http.App, Cable } fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, ActionCable } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: config.port })?
+        defer handle.release()
+        std.sys.Stdio.eprintln("http://localhost:${config.port}")
+        scope {
+            let live = fork {
+                try { hub.run()? } catch { e => std.sys.Stdio.eprintln("red: live updates stopped: $e") }
+            }
+            defer live.join_ok()
+            defer hub.stop()
+            server.run_on_signals(signals)?
+        }
+    }
+}

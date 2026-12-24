@@ -1,0 +1,184 @@
+/// The Rails app's model and controller tests, run against the whole app in memory.
+namespace blog
+
+priv const FORM: str = "Content-Type: application/x-www-form-urlencoded\r\n"
+priv const VALID: str = "article%5Btitle%5D=New+Title&article%5Bbody%5D=A+sufficiently+long+body+for+validation."
+
+priv fn text_of(res: http.Response) -> str {
+    match res.body { .Text(t) => t.clone(), _ => "" }
+}
+
+priv fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
+}
+
+test "the index lists articles newest first with their comment counts" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        seed()?
+        let res = http.call(.Get, "/articles")
+        let page = text_of(res)
+        assert res.status == 200
+        assert page.contains("(2 comments)") && page.contains("(1 comment)") && page.contains("(0 comments)")
+        let newest = page.find("Ruby2JS: Rails Everywhere")?
+        assert newest < page.find("Getting Started with Rails")?
+    }
+}
+
+test "an empty index says so" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        assert text_of(http.call(.Get, "/")).contains("No articles found.")
+    }
+}
+
+test "a valid article is created and its notice shows once" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        let res = http.call(.Post, "/articles", FORM, VALID)
+        assert res.status == 303
+        assert res.header("Location") == .Some("/articles/1")
+        let cookie = res.header("Set-Cookie") ?? ""
+        let shown = http.call(.Get, "/articles/1", "Cookie: ${cookie.split(";")[0]}\r\n")
+        assert text_of(shown).contains("Article was successfully created.")
+        assert text_of(shown).contains("New Title")
+        assert (shown.header("Set-Cookie") ?? "").contains("Max-Age=0")
+        assert !text_of(http.call(.Get, "/articles/1")).contains("successfully")
+    }
+}
+
+test "an invalid article is refused with its errors" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        let res = http.call(.Post, "/articles", FORM, "article%5Btitle%5D=&article%5Bbody%5D=short")
+        let page = text_of(res)
+        assert res.status == 422
+        assert page.contains("2 errors prohibited this article from being saved:")
+        assert page.contains("Title can&#39;t be blank")
+        assert page.contains("Body is too short (minimum is 10 characters)")
+        assert page.contains("short</textarea>")
+        assert count("articles")? == 0
+    }
+}
+
+test "an article is updated by PATCH and by a form's _method" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        seed()?
+        assert http.call(.Patch, "/articles/1", FORM, VALID).status == 303
+        assert Article.find(1)?.title == "New Title"
+        assert http.call(.Post, "/articles/2", FORM, "_method=patch&$VALID").status == 303
+        assert Article.find(2)?.title == "New Title"
+        assert http.call(.Patch, "/articles/3", FORM, "article%5Btitle%5D=").status == 422
+        assert http.call(.Post, "/articles/1", FORM, VALID).status == 404
+    }
+}
+
+test "destroying an article takes its comments with it" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        seed()?
+        let res = http.call(.Post, "/articles/1", FORM, "_method=delete")
+        assert res.status == 303
+        assert res.header("Location") == .Some("/articles")
+        assert count("articles")? == 2
+        assert count("comments")? == 1
+    }
+}
+
+test "comments are created and destroyed under their own article" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        seed()?
+        let good = "comment%5Bcommenter%5D=Dan&comment%5Bbody%5D=Hello"
+        assert http.call(.Post, "/articles/3/comments", FORM, good).status == 303
+        assert count("comments")? == 4
+        assert http.call(.Post, "/articles/3/comments", FORM, "comment%5Bcommenter%5D=").status == 303
+        assert http.call(.Post, "/articles/999/comments", FORM, good).status == 404
+        assert count("comments")? == 4
+        assert http.call(.Delete, "/articles/2/comments/1").status == 404
+        assert http.call(.Delete, "/articles/1/comments/1").status == 303
+        assert count("comments")? == 3
+    }
+}
+
+test "what people write is escaped" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        let id = add_article("<script>\"x\"</script>", "</textarea><b>bold</b>")?
+        for path in ["/articles", "/articles/$id", "/articles/$id/edit"] {
+            let page = text_of(http.call(.Get, path))
+            assert page.contains("&lt;script&gt;&quot;x&quot;")
+            assert !page.contains("<script>\"x\"") && !page.contains("<b>bold")
+        }
+    }
+}
+
+test "unknown articles, odd ids and paths outside public are not found" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        for path in ["/articles/999", "/articles/x", "/articles/99999999999999999999", "/articles/.json", "/articles/9.json", "/assets/..%2F..%2Fpackage.blood", "/nope"] {
+            assert http.call(.Get, path).status == 404
+        }
+    }
+}
+
+test "changes asked for by another site are refused" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        assert http.call(.Post, "/articles", "${FORM}Sec-Fetch-Site: cross-site\r\n", VALID).status == 403
+        assert http.call(.Post, "/articles", "${FORM}Origin: https://evil.example\r\n", VALID).status == 403
+        assert count("articles")? == 0
+        assert http.call(.Post, "/articles", "${FORM}Origin: http://localhost\r\n", VALID).status == 303
+    }
+}
+
+/// What was broadcast since the last call: topic and opening tag, without what's in the template.
+priv fn sent() -> Vec<str> needs { red.Sent } {
+    let out: Vec<str> = []
+    for (topic, message) in red.Sent.take() { out.push("$topic: ${message.split("<template>")[0]}") }
+    out
+}
+
+test "each change is broadcast to the pages that show it, and only those" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        seed()?
+        let _ = red.Sent.take()
+        let replace = "articles: <turbo-stream action=\"replace\" target=\"article_1\">"
+
+        let _ = http.call(.Post, "/articles", FORM, VALID)
+        assert sent() == ["articles: <turbo-stream action=\"prepend\" target=\"articles\">"]
+        let _ = http.call(.Patch, "/articles/1", FORM, VALID)
+        assert sent() == [replace.clone()]
+
+        let _ = http.call(.Post, "/articles/1/comments", FORM, "comment%5Bcommenter%5D=Dan&comment%5Bbody%5D=%3Cb%3E")
+        let both = red.Sent.take()
+        assert both.len() == 2
+        assert both[0].0 == "article_1_comments" && both[1].0 == "articles"
+        assert both[0].1.starts_with("<turbo-stream action=\"append\" target=\"comments\"><template>")
+        assert both[0].1.contains("&lt;b&gt;") && !both[0].1.contains("<b>")
+        assert both[1].1.contains("(3 comments)")
+
+        let _ = http.call(.Delete, "/articles/1/comments/4")
+        assert sent() == ["article_1_comments: <turbo-stream action=\"remove\" target=\"comment_4\"></turbo-stream>", replace]
+        let _ = http.call(.Delete, "/articles/1")
+        assert sent() == [
+            "articles: <turbo-stream action=\"remove\" target=\"article_1\"></turbo-stream>",
+            "article_1_comments: <turbo-stream action=\"remove\" target=\"comment_1\"></turbo-stream>",
+            "article_1_comments: <turbo-stream action=\"remove\" target=\"comment_2\"></turbo-stream>",
+        ]
+    }
+}
+
+test "refused changes broadcast nothing" {
+    provide { std.sys.Host, sql.sqlite.Memory, red.Cable.Log, Blog, red.App } {
+        migrate()?
+        seed()?
+        let _ = red.Sent.take()
+        let _ = http.call(.Post, "/articles", FORM, "article%5Btitle%5D=")
+        let _ = http.call(.Post, "/articles/1/comments", FORM, "comment%5Bcommenter%5D=")
+        let _ = http.call(.Delete, "/articles/999")
+        assert red.Sent.take().is_empty()
+    }
+}

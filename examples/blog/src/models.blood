@@ -1,0 +1,30 @@
+/// Articles and comments.
+namespace blog
+
+@derive(sql.Row, red.Model, Eq, Show)
+@red.Model(table: "articles", order: "created_at DESC, id DESC", broadcasts_to: "articles", inserts_by: "prepend")
+pub struct Article {
+    pub id: i64,
+    @red.Model(presence: true) pub title: str,
+    @red.Model(presence: true, min_length: 10) pub body: str,
+    pub created_at: str,
+    pub updated_at: str,
+    @red.Model(count_of: "comments.article_id") pub comments_count: i64,
+}
+
+@derive(sql.Row, red.Model, Eq, Show)
+@red.Model(table: "comments", broadcasts_to: "article_{article_id}_comments")
+pub struct Comment {
+    pub id: i64,
+    @red.Model(belongs_to: true) pub article_id: i64,
+    @red.Model(presence: true) pub commenter: str,
+    @red.Model(presence: true) pub body: str,
+}
+
+impl red.Partial for Article {
+    fn render(a: Self) -> http.SafeHtml { article_card(a) }
+}
+
+impl red.Partial for Comment {
+    fn render(c: Self) -> http.SafeHtml { comment_card(c) }
+}

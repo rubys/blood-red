@@ -1,0 +1,50 @@
+/// Migrations and sample data.
+namespace blog
+
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let migrations: Vec<sql.Migration> = [
+        sql.Migration { version: 1, name: "create_articles", up: """
+            CREATE TABLE articles(
+              id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+              title TEXT NOT NULL,
+              body TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """ },
+        sql.Migration { version: 2, name: "create_comments", up: """
+            CREATE TABLE comments(
+              id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+              article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+              commenter TEXT NOT NULL,
+              body TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE INDEX index_comments_on_article_id ON comments(article_id)
+            """ },
+    ]
+    let _ = sql.migrate(migrations)?
+}
+
+/// Adds the sample articles and comments, unless there are articles already.
+pub fn seed() needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    if !Article.all()?.is_empty() { return }
+    let first = add_article("Getting Started with Rails", "Rails is a web application framework running on the Ruby programming language. It makes building web apps faster and easier with conventions over configuration.")?
+    add_comment(first, "Alice", "Great introduction! Rails really does make development faster.")?
+    add_comment(first, "Bob", "I love how Rails handles database migrations automatically.")?
+    let second = add_article("Understanding MVC Architecture", "MVC stands for Model-View-Controller. Models handle data and business logic, Views display information to users, and Controllers coordinate between them.")?
+    add_comment(second, "Carol", "This pattern really helps keep code organized!")?
+    let _ = add_article("Ruby2JS: Rails Everywhere", "Ruby2JS transpiles Ruby to JavaScript, enabling Rails applications to run in browsers, on Node.js, and at the edge. Same code, different runtimes.")?
+}
+
+priv fn add_article(title: str, body: str) -> i64 needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    match Article.create(Article.Draft { title: title.clone(), body: body.clone() })? {
+        .Ok(a) => a.id,
+        .Err(_) => fail std.NotFound {},
+    }
+}
+
+priv fn add_comment(article_id: i64, commenter: str, body: str) needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let _ = Comment.create(article_id, Comment.Draft { commenter: commenter.clone(), body: body.clone() })?
+}

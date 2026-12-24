@@ -1,0 +1,15 @@
+/// Serves the blog. [[red.Config.from_env]] lists the settings.
+namespace blog
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.NotFound } {
+    provide { std.sys.Host } {
+        let config = red.Config.from_env()?
+        let hub = red.CableHub.new(config.secret)
+        defer hub.release()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, sql.sqlite.Open(config.database, busy_ms: 2_000), red.Cable.Live(hub), Blog, red.App } {
+            migrate()?
+            seed()?
+            red.serve(config, hub)?
+        }
+    }
+}

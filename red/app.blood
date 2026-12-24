@@ -1,0 +1,226 @@
+/// Resource routes, the request an action sees, and the layer that turns a [[Site]] into a server's
+/// `http.App`.
+namespace red
+
+/// The seven things a resource can do.
+@derive(Copy, Eq, Show)
+pub enum Action { Index, New, Create, Show, Edit, Update, Destroy }
+
+/// An app: its routes, what they do, and how it reports a problem.
+pub service Site {
+    /// Declares the routes, with [[resources]] and [[root]].
+    fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    /// Answers a request for one of them. A failure becomes a 404 or a logged 500.
+    fn act(c: Context) -> http.Response fails { sql.Error, std.NotFound }
+    fn error_page(title: str, text: str) -> http.SafeHtml
+}
+
+// A route's id is its resource times STRIDE plus one of these.
+priv const STRIDE: u32 = 16
+priv const INDEX: u32 = 0
+priv const NEW: u32 = 1
+priv const CREATE: u32 = 2
+priv const SHOW: u32 = 3
+priv const EDIT: u32 = 4
+priv const PATCH: u32 = 5
+priv const PUT: u32 = 6
+priv const DELETE: u32 = 7
+priv const ROOT: u32 = 8
+priv const INDEX_JSON: u32 = 9
+priv const SHOW_JSON: u32 = 10
+// HTML forms can only GET and POST, so they name the method they mean in `_method`.
+priv const POST_ANY: u32 = 11
+priv const POST_PATCH: u32 = 12
+priv const POST_DELETE: u32 = 13
+
+/// The largest number a resource can have.
+pub const MAX_RESOURCE: u32 = 65_535
+
+priv const ASSET: u32 = 0xFFFF_0002
+priv const PUBLIC: u32 = 0xFFFF_0003
+priv const MAX_FILE: u64 = 16_777_216
+
+pub struct ResourceOptions {
+    /// The actions to route, or all seven when empty.
+    pub only: Vec<Action> = [],
+    /// Nests the resource below another: `/articles/{id}/comments`.
+    pub under: str = "",
+    /// Adds `/name.json` and `/name/{id}.json`.
+    pub json: bool = false,
+}
+
+priv fn ResourceOptions.has(o: ResourceOptions, a: Action) -> bool { o.only.is_empty() || o.only.any({ x => x == a }) }
+
+/// Routes `/name` and `/name/{id}` to `resource`, a number of your choosing that
+/// [[Context.resource]] repeats.
+pub fn resources(mut b: http.RouterBuilder, resource: u32, name: str, o: ResourceOptions = ResourceOptions {}) fails { http.RouteConflict }
+    requires resource <= MAX_RESOURCE
+{
+    let base = resource * STRIDE
+    let all = if o.under == "" { "/$name" } else { "/${o.under}/{id}/$name" }
+    // http wants one name for each place in a path, whichever resource it's for.
+    let one = if o.under == "" { "$all/{id}" } else { "$all/{child_id}" }
+    if o.has(.Index) {
+        b.add(.Get, all, base + INDEX)?
+        if o.json { b.add(.Get, "$all.json", base + INDEX_JSON)? }
+    }
+    if o.has(.New) { b.add(.Get, "$all/new", base + NEW)? }
+    if o.has(.Create) { b.add(.Post, all, base + CREATE)? }
+    if o.has(.Show) {
+        b.add(.Get, one, base + SHOW)?
+        if o.json { b.add(.Get, "$one.json", base + SHOW_JSON)? }
+    }
+    if o.has(.Edit) { b.add(.Get, "$one/edit", base + EDIT)? }
+    if o.has(.Update) {
+        b.add(.Patch, one, base + PATCH)?
+        b.add(.Put, one, base + PUT)?
+    }
+    if o.has(.Destroy) { b.add(.Delete, one, base + DELETE)? }
+    if o.has(.Update) && o.has(.Destroy) {
+        b.add(.Post, one, base + POST_ANY)?
+    } else if o.has(.Update) {
+        b.add(.Post, one, base + POST_PATCH)?
+    } else if o.has(.Destroy) {
+        b.add(.Post, one, base + POST_DELETE)?
+    }
+}
+
+/// Makes `/` the index of `resource`.
+pub fn root(mut b: http.RouterBuilder, resource: u32) fails { http.RouteConflict }
+    requires resource <= MAX_RESOURCE
+{
+    b.add(.Get, "/", resource * STRIDE + ROOT)?
+}
+
+/// A request, as an action sees it.
+pub struct Context {
+    pub resource: u32,
+    pub action: Action,
+    /// The path ended in `.json`.
+    pub json: bool,
+    /// The notice a redirect left for this page, or `""`. [[Context.page]] clears it.
+    pub notice: str,
+    /// The `Host` header.
+    pub host: str,
+    priv ids: Vec<str>,
+    priv form: Vec<(str, str)>,
+}
+
+/// The id at the end of the path.
+pub fn Context.id(c: Context) -> i64 fails { std.NotFound } {
+    if c.action is .Index | .New | .Create { fail std.NotFound {} }
+    id_from_end(c, 0)?
+}
+
+/// The id of the resource this one is nested under.
+pub fn Context.parent_id(c: Context) -> i64 fails { std.NotFound } {
+    id_from_end(c, if c.action is .Index | .New | .Create { 0 } else { 1 })?
+}
+
+priv fn id_from_end(c: Context, back: u64) -> i64 fails { std.NotFound } {
+    if c.ids.len() <= back { fail std.NotFound {} }
+    std.num.parse_i64(c.ids[c.ids.len() - 1 - back]) ?? fail std.NotFound {}
+}
+
+/// A field of the submitted form, or `""`.
+pub fn Context.field(c: Context, name: str) -> str { http.Form.get_cloned(c.form, name) ?? "" }
+
+/// Answers with a page that has shown `c.notice`, so that it isn't shown again.
+pub fn Context.page(c: Context, move body: http.SafeHtml) -> http.Response {
+    let res = http.Response.html(200, move body)
+    if c.notice.is_empty() { return res }
+    res.with_added_header("Set-Cookie", flash_cookie("", 0))
+}
+
+/// Sends the browser to `path` with `GET`, to show `notice` once unless it's empty.
+pub fn redirect(path: str, notice: str = "") -> http.Response {
+    let res = http.Response.empty(303).with_header("Location", path)
+    if notice.is_empty() { return res }
+    let value = ""
+    std.url.encode_component(mut value, notice)
+    res.with_added_header("Set-Cookie", flash_cookie(value, 60))
+}
+
+priv const FLASH: str = "flash"
+
+/// The cookie holds no secret, and plain `http://` on a LAN must keep it, so it isn't `Secure`.
+priv fn flash_cookie(value: str, max_age: u64) -> str {
+    http.Cookie.format(FLASH, value, http.CookieOptions { secure: false, max_age: .Some(max_age) }) ?? ""
+}
+
+/// Serves a [[Site]], and the files in `public/`.
+pub layer App: http.App needs { Site, std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        Site.draw(mut b)?
+        b.add(.Get, "/assets/{file}", ASSET)?
+        b.add(.Get, "/{file}", PUBLIC)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if !same_origin(req) {
+            return http.Response.html(403, Site.error_page("Forbidden", "This request came from another site."))
+        }
+        try {
+            match req.route_id {
+                ASSET => public_file(req, "assets/${req.param(0) ?? ""}")?,
+                PUBLIC => public_file(req, req.param(0) ?? "")?,
+                _ => Site.act(context(req)?)?,
+            }
+        } catch {
+            std.NotFound {} => http.Response.html(404, Site.error_page("Not found", "The page you were looking for doesn't exist.")),
+            e => {
+                std.sys.Stdio.eprintln("red: $e")
+                http.Response.html(500, Site.error_page("Something went wrong", "Please try again."))
+            }
+        }
+    }
+}
+
+priv fn context(req: http.Request) -> Context fails { std.NotFound } {
+    let form = http.Form.parse(std.bytes.to_str(req.body_bytes()) ?? "")
+    let route = req.route_id % STRIDE
+    let action: Action = match route {
+        INDEX | INDEX_JSON | ROOT => .Index,
+        NEW => .New,
+        CREATE => .Create,
+        SHOW | SHOW_JSON => .Show,
+        EDIT => .Edit,
+        PATCH | PUT => .Update,
+        DELETE => .Destroy,
+        _ => match http.Form.get_cloned(form, "_method") ?? "" {
+            "patch" | "put" if route != POST_DELETE => .Update,
+            "delete" if route != POST_PATCH => .Destroy,
+            _ => fail std.NotFound {},
+        },
+    }
+    let ids: Vec<str> = []
+    while req.param(ids.len()) is .Some(id) { ids.push(id.clone()) }
+    let notice = ""
+    std.url.decode_component(http.Cookie.get(req.header("Cookie") ?? "", FLASH) ?? "", mut notice) ?? ()
+    Context {
+        resource: req.route_id / STRIDE,
+        action,
+        json: route == INDEX_JSON || route == SHOW_JSON,
+        notice,
+        host: (req.header("Host") ?? "localhost").clone(),
+        ids,
+        form,
+    }
+}
+
+priv fn public_file(req: http.Request, path: str) -> http.Response needs { std.sys.Fs } fails { std.NotFound } {
+    let res = http.open_static_file(std.path.OsPath.from_str("public"), path, req).into_response(MAX_FILE)
+    if res.status == 404 { fail std.NotFound {} }
+    res
+}
+
+/// False for a change another site asked the browser to make (cross-site request forgery).
+/// Browsers send `Sec-Fetch-Site` or `Origin`; clients that send neither carry no one's cookies.
+priv fn same_origin(req: http.Request) -> bool {
+    if req.method() is .Get | .Head | .Options { return true }
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" || site == "none" }
+    let .Some(origin) = req.header("Origin") else { return true }
+    let host = req.header("Host") ?? "localhost"
+    origin == "http://$host" || origin == "https://$host"
+}

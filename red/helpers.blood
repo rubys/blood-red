@@ -1,0 +1,76 @@
+/// View helpers with the names and output of their Rails counterparts.
+namespace red
+
+pub fn link_to(text: str, href: str, class: str) -> http.SafeHtml {
+    html"<a class=\"$class\" href=\"$href\">$text</a>"
+}
+
+/// A one-button form that sends `DELETE` to `action`, after Turbo asks for confirmation.
+pub fn delete_button(text: str, action: str, class: str, form_class: str = "button_to") -> http.SafeHtml {
+    html"""
+    <form class="$form_class" method="post" action="$action"><input type="hidden" name="_method" value="delete"><button class="$class" data-turbo-confirm="Are you sure?" type="submit">$text</button></form>
+    """
+}
+
+pub fn pluralize(n: i64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+/// How many characters `s` holds.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// `s` cut to at most `length` characters, the last three being `...` when anything was cut.
+pub fn truncate(s: str, length: u64) -> str requires length >= 3 {
+    if char_count(s) <= length { return s.clone() }
+    let out = ""
+    let kept: u64 = 0
+    for c in s.chars() {
+        if kept == length - 3 { break }
+        out.push(std.text.from_scalar(c))
+        kept += 1
+    }
+    out.push("...")
+    out
+}
+
+pub fn is_blank(s: str) -> bool { std.text.trim_view(s).len() == 0 }
+
+/// The current time as Rails stores it in SQLite: `2026-12-24 14:13:07.618350`, in UTC.
+pub fn db_now() -> str needs { std.sys.Clock } {
+    let now = std.time.utc(std.sys.Clock.wall())
+    let out = std.time.format_date(now.date)
+    let micros = (now.time.nano / 1000).to_u64()
+    out.push(" ")
+    for part in [now.time.hour.to_u64(), now.time.minute.to_u64()] {
+        std.text.push_pad_start(mut out, "$part", 2, std.text.Char('0'))
+        out.push(":")
+    }
+    std.text.push_pad_start(mut out, "${now.time.second.to_u64()}", 2, std.text.Char('0'))
+    out.push(".")
+    std.text.push_pad_start(mut out, "$micros", 6, std.text.Char('0'))
+    out
+}
+
+/// A stored time as Rails writes it in JSON: `2026-12-24T14:13:07.618Z`.
+pub fn json_time(stored: str) -> str {
+    if stored.len() < 23 || !stored.is_char_boundary(23) { return stored.clone() }
+    let out = stored.replace(" ", "T")
+    "${out[0..23]}Z"
+}
+
+/// `created_at` as `Created at`.
+pub fn humanize(name: str) -> str {
+    let words = name.replace("_", " ")
+    if words.is_empty() || !words.is_char_boundary(1) { return words }
+    let first = std.text.ascii_upper_str(words[0..1].clone())
+    "$first${words[1..].clone()}"
+}
+
+/// Marks a label or input the way Rails does when its field has an error.
+pub fn field_wrapper(errors: Vec<FieldError>, field: str, inner: http.SafeHtml) -> http.SafeHtml {
+    if errors.any({ e => e.field == field }) { html"<div class=\"field_with_errors\">$inner</div>" } else { html"$inner" }
+}

@@ -1,0 +1,114 @@
+/// Action Cable over real sockets, with `http.WsConn` as the browser.
+namespace red
+
+priv const SECRET: str = "a secret for tests"
+priv const WAIT_NS: u64 = 5_000_000_000
+
+test "only topics signed with the same secret are accepted" {
+    let signed = sign_topic(SECRET, "articles")
+    // Computed with OpenSSL.
+    assert signed == "ImFydGljbGVzIg==--91da23b781e3dcd45ed8757406451d90cd7697268550085611aa0e6b79b60e55"
+    assert verified_topic(SECRET, signed) == .Some("articles")
+    assert verified_topic("another secret", signed) is .None
+    assert verified_topic(SECRET, "${sign_topic(SECRET, "a").split("--")[0]}--${signed.split("--")[1]}") is .None
+    for bad in ["", "--", "articles", "ImFydGljbGVzIg==", "ImFydGljbGVzIg==--unsigned"] {
+        assert verified_topic(SECRET, bad) is .None
+    }
+}
+
+/// The next message that isn't a ping, or "closed".
+priv fn next_text(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    let deadline = std.sys.Clock.now() + WAIT_NS
+    loop {
+        match c.next_event(deadline)? {
+            .Some(.Message(.Text(t))) => if !t.contains("\"ping\"") { return t }
+            .Some(.Closed(_)) => return "closed",
+            .None => return "nothing came",
+            _ => (),
+        }
+    }
+}
+
+priv fn identifier(signed: str) -> str {
+    "{\"channel\":\"Turbo::StreamsChannel\",\"signed_stream_name\":\"$signed\"}"
+}
+
+priv fn command(name: str, id: str) -> str { "{\"command\":\"$name\",\"identifier\":${std.json.encode(id)}}" }
+
+priv layer Nothing: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.status(404) }
+}
+
+test "a browser subscribes, gets broadcasts, unsubscribes, and is told of the shutdown" {
+    let hub = CableHub.new(SECRET)
+    defer hub.release()
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, http.LiteralLookup, Cable.Live(hub), Nothing, ActionCable } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50 })?
+        defer handle.release()
+        let port = handle.port()
+        let origin = "http://127.0.0.1:$port"
+        let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+        scope {
+            let live = fork { (try hub.run()) is .Ok(_) }
+            let browser = fork {
+                defer hub.stop()
+                defer handle.shutdown()
+                let c = http.WsConn.connect("ws://127.0.0.1:$port/cable", [("Origin", origin.clone())], .Some("actioncable-v1-json"), dial)?
+                defer c.abort()
+                let got: Vec<str> = [next_text(mut c)?]
+
+                let id = identifier(Cable.sign("articles"))
+                c.send_text(command("subscribe", id), std.sys.Clock.now() + WAIT_NS)?
+                got.push(next_text(mut c)?)
+                let forged = identifier("ImFydGljbGVzIg==--unsigned")
+                c.send_text(command("subscribe", forged), std.sys.Clock.now() + WAIT_NS)?
+                got.push(next_text(mut c)?)
+
+                Cable.broadcast("other", "not for this page")
+                Cable.broadcast("articles", "<b>\"hi\"</b>")
+                got.push(next_text(mut c)?)
+                // Larger than a socket takes at once.
+                let big = "x".repeat(900_000)
+                Cable.broadcast("articles", big)
+                let large = next_text(mut c)?
+                got.push(if large.contains(big) { "all of it" } else { "only ${large.len} bytes" })
+
+                c.send_text(command("unsubscribe", id), std.sys.Clock.now() + WAIT_NS)?
+                c.send_text(command("subscribe", identifier(Cable.sign("last"))), std.sys.Clock.now() + WAIT_NS)?
+                let _ = next_text(mut c)?
+                Cable.broadcast("articles", "too late")
+                hub.stop()
+                got.push(next_text(mut c)?)
+                got.push(next_text(mut c)?)
+
+                got.push(try {
+                    let foreign = http.WsConn.connect("ws://127.0.0.1:$port/cable", [("Origin", "http://evil.example")], .Some("actioncable-v1-json"), dial)?
+                    foreign.abort()
+                    "let in"
+                } catch {
+                    http.WsConnError.Protocol(.BadUpgrade { status, .. }) => "refused $status",
+                    e => "$e",
+                })
+                got
+            }
+            let served = try { server.run()?; true } catch { _ => false }
+            let looped = live.join_ok()
+            let got: Vec<str> = match browser.join() {
+                .Ok(lines) => lines
+                .Err { .. } => { let none: Vec<str> = ["the browser task failed"]; none }
+            }
+            assert served && looped
+            assert got == [
+                "{\"type\":\"welcome\"}",
+                "{\"identifier\":${std.json.encode(identifier(sign_topic(SECRET, "articles")))},\"type\":\"confirm_subscription\"}",
+                "{\"identifier\":${std.json.encode(identifier("ImFydGljbGVzIg==--unsigned"))},\"type\":\"reject_subscription\"}",
+                "{\"identifier\":${std.json.encode(identifier(sign_topic(SECRET, "articles")))},\"message\":\"<b>\\\"hi\\\"</b>\"}",
+                "all of it",
+                "{\"type\":\"disconnect\",\"reason\":\"server_restart\",\"reconnect\":true}",
+                "closed",
+                "refused 403",
+            ]
+        }
+    }
+}

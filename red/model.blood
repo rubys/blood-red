@@ -1,0 +1,225 @@
+/// `@derive(red.Model)`: finders, validated changes and live updates for a struct that is a row.
+///
+/// Give the struct `@derive(sql.Row, red.Model)` and `@red.Model(table: "comments")`. The table needs
+/// an `id INTEGER PRIMARY KEY` and `created_at` and `updated_at` text columns; the struct needs `id`
+/// and may leave the times out. Every other `str` field is one a person may set. That adds:
+///
+/// - `Comment.Draft`: what a person may set, each field `""` unless given
+/// - `Comment.params(c)`: a draft from the submitted form's `comment[body]` and so on
+/// - `Comment.draft_of(comment)`: a draft to edit
+/// - `Comment.all()` and `Comment.find(id)`
+/// - `Comment.validate(draft)`, `Comment.create(draft)`, `Comment.update(id, draft)` and
+///   `Comment.destroy(comment)`
+///
+/// With a `belongs_to` field, `create` takes the parent's id first, and [[children]] and [[child]]
+/// look rows up by it. With `broadcasts_to`, changes are also sent to open pages, drawn by the
+/// struct's [[Partial]]; see also [[refresh]] and [[broadcast_removed]].
+namespace red
+
+/// The arguments of `@red.Model(...)`: the first five on the struct, the others on a field.
+pub struct ModelAttrs {
+    pub table: str = "",
+    /// SQL for `ORDER BY`. The default is `id`.
+    pub order: str = "",
+    /// The topic to broadcast changes to. `{article_id}` stands for that field.
+    pub broadcasts_to: str = "",
+    /// Where a new row goes in the element whose id is the table's name.
+    pub inserts_by: str = "",
+    /// Refuses `""` and spaces.
+    pub presence: bool = false,
+    /// The fewest characters.
+    pub min_length: i64 = 0,
+    /// The field holds the id of the row this one belongs to. One field can say so.
+    pub belongs_to: bool = false,
+    /// The field is the number of rows whose column holds this row's id: `comments.article_id`.
+    pub count_of: str = "",
+}
+
+/// How a row looks on a page, for live updates.
+pub trait Partial {
+    fn render(x: Self) -> http.SafeHtml
+}
+
+/// What the derive knows about a model. Use the functions it adds to the struct instead.
+@deriver(
+    red.derive_model,
+    attrs: red.ModelAttrs,
+    outputs: [
+        "default",
+        "struct {T}.Draft",
+        "fn {T}.params",
+        "fn {T}.draft_of",
+        "fn {T}.all",
+        "fn {T}.find",
+        "fn {T}.validate",
+        "fn {T}.create",
+        "fn {T}.update",
+        "fn {T}.destroy",
+    ],
+    uses: [
+        red.Cable,
+        red.Context,
+        red.FieldError,
+        red.Rule,
+        red.internal.all,
+        red.internal.find,
+        red.internal.validate,
+        red.internal.create,
+        red.internal.update,
+        red.internal.destroy,
+        red.internal.text,
+        red.internal.param,
+        red.internal.topic,
+        red.internal.created,
+        red.internal.updated,
+        red.internal.destroyed,
+        sql.Db,
+        std.sys.Clock,
+        std.Vec,
+        std.Result,
+    ],
+)
+pub trait Model {
+    fn table() -> str
+    /// The table's name for one row: `article`.
+    fn key() -> str
+    /// What to select, in SQL.
+    fn columns() -> str
+    fn order() -> str
+    fn inserts_by() -> str
+    /// The `belongs_to` column, or `""`.
+    fn parent() -> str
+    /// One for each field a person may set, in order.
+    fn rules() -> Vec<Rule>
+    fn id_of(x: Self) -> i64
+    fn topic(x: Self) -> str
+}
+
+pub struct Rule {
+    pub field: str,
+    pub presence: bool,
+    pub min_length: u64,
+}
+
+/// One failed validation: `message` completes a sentence that starts with the field's name.
+@derive(Eq, Show)
+pub struct FieldError {
+    pub field: str,
+    pub message: str,
+}
+
+pub fn FieldError.sentence(e: FieldError) -> str { "${humanize(e.field)} ${e.message}" }
+
+@derive(sql.Row, Copy)
+priv struct NewId { id: i64 }
+
+// What the derived functions call. What [[Model]] returns is SQL the derive has checked or that
+// the app wrote in an attribute, never anything from a request.
+
+pub fn red.internal.all<T: sql.Row + Model>() -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} ORDER BY ${Model.order<T>()}", [])?
+}
+
+pub fn red.internal.find<T: sql.Row + Model>(id: i64) -> T needs { sql.Db } fails { sql.Error, std.NotFound } {
+    sql.query_opt<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} WHERE id = ?", [sql.int(id)])? ?? fail std.NotFound {}
+}
+
+/// `values` are the fields [[Model.rules]] names, in the same order.
+pub fn red.internal.validate<T: Model>(values: Vec<str>) -> Vec<FieldError> {
+    let errors: Vec<FieldError> = []
+    let rules = Model.rules<T>()
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        let value = values[i]
+        if rule.presence && is_blank(value) {
+            errors.push(FieldError { field: rule.field.clone(), message: "can't be blank" })
+        }
+        if char_count(value) < rule.min_length {
+            errors.push(FieldError { field: rule.field.clone(), message: "is too short (minimum is ${pluralize(rule.min_length.to_i64(), "character")})" })
+        }
+    }
+    errors
+}
+
+/// `columns` and `parents` are the `belongs_to` fields and their values.
+pub fn red.internal.create<T: sql.Row + Model>(columns: Vec<str>, parents: Vec<i64>, values: Vec<str>) -> Result<T, Vec<FieldError>> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let errors = red.internal.validate<T>(values)
+    if !errors.is_empty() { return .Err(errors) }
+    let names = ""
+    let marks = ""
+    let vals: Vec<sql.Val> = []
+    for column in columns { names.push("$column, "); marks.push("?, ") }
+    for id in parents { vals.push(sql.int(id)) }
+    for rule in Model.rules<T>() { names.push("${rule.field}, "); marks.push("?, ") }
+    for value in values { vals.push(sql.text(value)) }
+    let now = db_now()
+    vals.push(sql.text(now))
+    vals.push(sql.text(now))
+    let made = sql.returning_one<NewId>("INSERT INTO ${Model.table<T>()}(${names}created_at, updated_at) VALUES(${marks}?, ?) RETURNING id", vals)?
+    .Ok(red.internal.find<T>(made.id)?)
+}
+
+pub fn red.internal.update<T: sql.Row + Model>(id: i64, values: Vec<str>) -> Result<T, Vec<FieldError>> needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let errors = red.internal.validate<T>(values)
+    if !errors.is_empty() { return .Err(errors) }
+    let sets = ""
+    let vals: Vec<sql.Val> = []
+    for rule in Model.rules<T>() { sets.push("${rule.field} = ?, ") }
+    for value in values { vals.push(sql.text(value)) }
+    vals.push(sql.text(db_now()))
+    vals.push(sql.int(id))
+    let _ = sql.exec("UPDATE ${Model.table<T>()} SET ${sets}updated_at = ? WHERE id = ?", vals)?
+    .Ok(red.internal.find<T>(id)?)
+}
+
+pub fn red.internal.destroy<T: Model>(x: T) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM ${Model.table<T>()} WHERE id = ?", [sql.int(Model.id_of<T>(x))])?
+}
+
+pub fn red.internal.text(x: str) -> str { x.clone() }
+
+pub fn red.internal.param(c: Context, name: str) -> str { c.field(name) }
+
+pub fn red.internal.topic(before: str, id: i64, after: str) -> str { "$before$id$after" }
+
+priv fn dom_id<T: Model>(x: T) -> str { "${Model.key<T>()}_${Model.id_of<T>(x)}" }
+
+pub fn red.internal.created<T: Model + Partial>(move saved: Result<T, Vec<FieldError>>) -> Result<T, Vec<FieldError>> needs { Cable } {
+    if saved is .Ok(x) { broadcast(Model.topic<T>(x), turbo_stream(Model.inserts_by<T>(), Model.table<T>(), Partial.render<T>(x))) }
+    saved
+}
+
+pub fn red.internal.updated<T: Model + Partial>(move saved: Result<T, Vec<FieldError>>) -> Result<T, Vec<FieldError>> needs { Cable } {
+    if saved is .Ok(x) { broadcast(Model.topic<T>(x), turbo_stream("replace", dom_id<T>(x), Partial.render<T>(x))) }
+    saved
+}
+
+pub fn red.internal.destroyed<T: Model>(x: T) needs { Cable, sql.Db } fails { sql.Error } {
+    red.internal.destroy<T>(x)?
+    broadcast(Model.topic<T>(x), turbo_stream_remove(dom_id<T>(x)))
+}
+
+/// The rows that belong to `parent`. Fails with `Usage` if the model has no `belongs_to` field.
+pub fn children<T: sql.Row + Model>(parent: i64) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    let column = Model.parent<T>()
+    if column == "" { fail sql.Error.Usage }
+    sql.query_as<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} WHERE $column = ? ORDER BY ${Model.order<T>()}", [sql.int(parent)])?
+}
+
+/// The row `id`, only if it belongs to `parent`.
+pub fn child<T: sql.Row + Model>(parent: i64, id: i64) -> T needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let column = Model.parent<T>()
+    if column == "" { fail sql.Error.Usage }
+    sql.query_opt<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} WHERE $column = ? AND id = ?", [sql.int(parent), sql.int(id)])? ?? fail std.NotFound {}
+}
+
+/// Redraws a row on open pages after something it shows changed, such as a count.
+pub fn refresh<T: sql.Row + Model + Partial>(id: i64) needs { Cable, sql.Db } fails { sql.Error, std.NotFound } {
+    let x = red.internal.find<T>(id)?
+    broadcast(Model.topic<T>(x), turbo_stream("replace", dom_id<T>(x), Partial.render<T>(x)))
+}
+
+/// Takes rows off open pages that the database deleted along with their parent.
+pub fn broadcast_removed<T: Model>(gone: Vec<T>) needs { Cable } {
+    for x in gone { broadcast(Model.topic<T>(x), turbo_stream_remove(dom_id<T>(x))) }
+}

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Times how long an edit takes to reach the page and the tests. Run bench/setup first."""
+import os, re, statistics, subprocess, time, urllib.request
+from pathlib import Path
+
+WORK = Path(__file__).resolve().parent / "work"
+BLOOD = os.environ.get("BLOOD", "blood")
+VIEW = ("examples/blog/src/views.blood", r'(text-4xl">Articles)[ 0-9]*(</h1>)')
+FRAMEWORK = ("red/app.blood", r"(Please try again)[ 0-9]*(\.)")
+RAILS_VIEW = ("app/views/articles/index.html.erb", r'(text-4xl">Articles)[ 0-9]*(</h1>)')
+RAILS_MODEL = ("app/models/article.rb", r"(# Broadcast article changes)[ 0-9]*( to)")
+edits = 0
+originals = {}
+
+def edit(where):
+    """Changes a number in a file, so that no two edits leave it the same."""
+    global edits
+    edits += 1
+    path, rx = where
+    file = Path(path).resolve()
+    old = file.read_text()
+    originals.setdefault(file, old)
+    text, count = re.subn(rx, lambda m: f"{m[1]} {edits}{m[2]}", old)
+    assert count, path
+    file.write_text(text)
+    return f"Articles {edits}</h1>"
+
+def restore():
+    for file, text in originals.items():
+        file.write_text(text)
+    originals.clear()
+
+def timed(*command, env=None):
+    start = time.time()
+    p = subprocess.run(command, capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    return time.time() - start
+
+def show(what, times):
+    print(f"{what:44} median {statistics.median(times):.2f}s  {[round(t, 2) for t in times]}", flush=True)
+
+def page(port):
+    try:
+        return urllib.request.urlopen(f"http://localhost:{port}/articles", timeout=20).read().decode()
+    except OSError:
+        return ""
+
+def wait_for(text, port, server):
+    while text not in page(port):
+        assert server.poll() is None, "the server stopped"
+        time.sleep(0.005)
+
+def stop(server):
+    server.terminate()
+    server.wait()
+
+os.chdir(WORK / "blood")
+build = (BLOOD, "build", "--dev", "blog.main", "-o", "examples/blog/bin/dev")
+for warm in ((BLOOD, "check"), build, (BLOOD, "test")):
+    timed(*warm)
+
+def after_edit(where, *command):
+    edit(where)
+    return timed(*command)
+
+show("blood: view edit, check", [after_edit(VIEW, BLOOD, "check") for _ in range(3)])
+server, times = None, []
+for _ in range(5):
+    want = edit(VIEW)
+    start = time.time()
+    timed(*build)
+    if server:
+        stop(server)
+    server = subprocess.Popen(["bin/dev"], cwd="examples/blog", env={**os.environ, "PORT": "4500"}, stderr=subprocess.DEVNULL)
+    wait_for(want, 4500, server)
+    times.append(time.time() - start)
+stop(server)
+show("blood: view edit to page", times)
+show("blood: view edit, all tests", [after_edit(VIEW, BLOOD, "test") for _ in range(3)])
+show("blood: framework edit, all tests", [after_edit(FRAMEWORK, BLOOD, "test") for _ in range(3)])
+
+restore()
+os.chdir(WORK / "rails-blog")
+env = {k: v for k, v in os.environ.items() if k not in ("RAILS_ENV", "SECRET_KEY_BASE")}
+timed("bin/rails", "db:prepare", env=env)
+# Assets built for production would hide changes to the ones being worked on.
+timed("bin/rails", "assets:clobber", "tailwindcss:build", env=env)
+server = subprocess.Popen(["bin/rails", "server", "-p", "4501"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    wait_for("Articles", 4501, server)
+    for what, where in (("view", RAILS_VIEW), ("model", RAILS_MODEL)):
+        times = []
+        for _ in range(5):
+            want = edit(where)
+            start = time.time()
+            html = page(4501)
+            times.append(time.time() - start)
+            assert what == "model" or want in html
+            time.sleep(0.3)
+        show(f"rails: {what} edit to page", times)
+finally:
+    stop(server)
+    restore()
+show("rails: all tests", [timed("bin/rails", "test", env=env) for _ in range(3)])
+print("bench/setup must be run again before bench/pages.mjs")

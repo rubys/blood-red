@@ -1,0 +1,40 @@
+/// Turbo Streams: changes sent to open pages over [[Cable]].
+namespace red
+
+/// Subscribes the page it's on to `topic`, for as long as the page is open. The topic is signed, so
+/// a page can only listen to what the server gave it.
+pub fn turbo_stream_from(topic: str) -> http.SafeHtml needs { Cable } {
+    html"<turbo-cable-stream-source channel=\"Turbo::StreamsChannel\" signed-stream-name=\"${Cable.sign(topic)}\"></turbo-cable-stream-source>"
+}
+
+/// Puts `content` at `action`'s place relative to the element whose id is `target`.
+pub fn turbo_stream(action: str, target: str, content: http.SafeHtml) -> http.SafeHtml {
+    html"<turbo-stream action=\"$action\" target=\"$target\"><template>$content</template></turbo-stream>"
+}
+
+pub fn turbo_stream_remove(target: str) -> http.SafeHtml {
+    html"<turbo-stream action=\"remove\" target=\"$target\"></turbo-stream>"
+}
+
+/// Sends a Turbo Stream to every page listening to `topic`.
+pub fn broadcast(topic: str, move message: http.SafeHtml) needs { Cable } {
+    Cable.broadcast(topic, message.into_str())
+}
+
+/// What tests read back from [[Cable.Log]].
+pub service Sent {
+    /// The topics and messages broadcast since the last call.
+    fn take() -> Vec<(str, str)>
+}
+
+/// A [[Cable]] for tests: it keeps what would have been broadcast, and "signs" topics with a prefix.
+pub layer Cable.Log: Cable, Sent {
+    let log: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new<Vec<(str, str)>>([])
+
+    fn sign(topic: str) -> str { "signed:$topic" }
+    fn broadcast(topic: str, message: str) {
+        log.with(|mut l: Vec<(str, str)>| { l.push((topic.clone(), message.clone())) })
+    }
+    fn adopt(move conn: http.DetachedConn) { let _ = conn.into_raw() }
+    fn take() -> Vec<(str, str)> { log.with(|mut l: Vec<(str, str)>| std.mem.replace(mut l, [])) }
+}

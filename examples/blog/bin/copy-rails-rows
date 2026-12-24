@@ -1,0 +1,20 @@
+#!/bin/sh
+# Replaces the Blood blog's rows with the Rails reference's, so bin/compare sees the same data.
+# Deletes every article and comment in the target. Stop the Blood server first.
+#
+#   bin/copy-rails-rows [DATABASE]    (default: storage/compare.sqlite3, which must exist)
+set -eu
+cd "$(dirname "$0")/.."
+db=${1:-storage/compare.sqlite3}
+[ -f "$db" ] || { echo "$db doesn't exist: start the blog once with DATABASE=$db" >&2; exit 1; }
+sqlite3 "$db" <<SQL
+ATTACH 'reference/rails-blog/storage/development.sqlite3' AS rails;
+BEGIN;
+DELETE FROM comments;
+DELETE FROM articles;
+INSERT INTO articles(id, title, body, created_at, updated_at)
+  SELECT id, title, body, created_at, updated_at FROM rails.articles;
+INSERT INTO comments(id, article_id, commenter, body, created_at, updated_at)
+  SELECT id, article_id, commenter, body, created_at, updated_at FROM rails.comments;
+COMMIT;
+SQL

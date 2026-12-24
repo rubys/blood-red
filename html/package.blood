@@ -1,0 +1,5 @@
+/// The escaping `html"..."` literal.
+Package {
+    name: "html"
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

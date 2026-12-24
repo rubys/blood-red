@@ -1,0 +1,12 @@
+/// View helpers.
+namespace red
+
+test "truncate counts characters, not bytes" {
+    assert truncate("héllo wörld", 11) == "héllo wörld"
+    assert truncate("héllo wörld", 8) == "héllo..."
+}
+
+test "times are stored and shown as Rails does" {
+    assert json_time("2026-12-24 14:13:07.618350") == "2026-12-24T14:13:07.618Z"
+    provide { std.sys.Clock.Fixed } { assert db_now() == "1970-01-01 00:00:00.000000" }
+}
