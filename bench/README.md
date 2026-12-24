@@ -1,8 +1,8 @@
 # Benchmark
 
-Compares the Blood blog with the Rails one it copies. It needs macOS (memory comes from
-`footprint`), Node, Python 3, `sqlite3`, [`wrk`](https://github.com/wg/wrk), Rails (made with
-8.1.4.1) and Blood 0.0.22. If `blood` isn't on your `PATH`, set `BLOOD` to its full path.
+Compares the Blood blog with the Rails one it copies. It runs on macOS and Linux, and
+needs Node, Python 3, `sqlite3`, [`wrk`](https://github.com/wg/wrk), Rails (made with 8.1.4.1) and
+Blood 0.0.22. If `blood` isn't on your `PATH`, set `BLOOD` to its full path.
 
 ```sh
 bench/setup          # builds both apps in bench/work, with the same rows
@@ -16,8 +16,12 @@ three threads. Each page gets `wrk` with 32 connections for 2 seconds, after a w
 
 Rails uses its generated production settings and YJIT, with the database paths filled in and logging
 reduced to warnings. The load comes from the same machine, so it competes with the 12 Rails processes
-for cores. Large tables, slow queries, Linux, PostgreSQL and open live-update connections aren't
+for cores. Large tables, slow queries, PostgreSQL and open live-update connections aren't
 covered.
+
+Memory is measured differently on each system. Linux divides shared memory among the processes that
+share it; macOS's `footprint` may count it more than once. On Linux, also try Rails with
+`RAILS_MAX_THREADS=1`, which was about a third faster for us.
 
 `bench/edits` changes the copies in `bench/work`, never your own files. The two test suites it times
 are different: the Blood one also covers the framework.

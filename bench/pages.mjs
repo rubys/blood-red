@@ -53,7 +53,7 @@ async function wrk(path, connections, seconds) {
   const find = rx => stdout.match(rx)?.[1]
   const problems = [find(/Non-2xx or 3xx responses: (\d+)/), find(/Socket errors: (.*)/)].filter(Boolean)
   return {
-    rate: Math.round(find(/Requests\/sec:\s+([\d.]+)/)), p50: find(/50%\s+(\S+)/), p99: find(/99%\s+(\S+)/),
+    rate: Math.round(find(/Requests\/sec:\s+([\d.]+)/)), p50: find(/^ +50% +(\S+)/m), p99: find(/^ +99% +(\S+)/m),
     problems: problems.length ? `  PROBLEMS: ${problems.join('; ')}` : ''
   }
 }
@@ -62,10 +62,27 @@ async function wrk(path, connections, seconds) {
 const family = pid => [pid, ...execFileSync('ps', ['-axo', 'pid=,ppid=']).toString().trim().split('\n')
   .map(line => line.trim().split(/\s+/).map(Number)).filter(([, parent]) => parent === pid).map(([p]) => p)]
 
-const cpuSeconds = pids => execFileSync('ps', ['-o', 'time=', '-p', pids.join(',')]).toString().trim().split('\n')
-  .reduce((sum, t) => sum + t.trim().split(':').reduce((s, part) => s * 60 + +part, 0), 0)
+const LINUX = process.platform === 'linux'
+const TICKS = LINUX ? +execFileSync('getconf', ['CLK_TCK']) : 0
 
+function cpuSeconds(pids) {
+  if (LINUX) {
+    // User and system time, counted from after the command name, which can contain spaces.
+    return pids.reduce((sum, p) => {
+      const f = readFileSync(`/proc/${p}/stat`, 'utf8').replace(/.*\) /s, '').split(' ')
+      return sum + (+f[11] + +f[12]) / TICKS
+    }, 0)
+  }
+  return execFileSync('ps', ['-o', 'time=', '-p', pids.join(',')]).toString().trim().split('\n')
+    .reduce((sum, t) => sum + t.trim().split(':').reduce((s, part) => s * 60 + +part, 0), 0)
+}
+
+// Linux divides shared memory among the processes that share it (PSS). macOS's footprint may not.
 function megabytes(pids) {
+  if (LINUX) {
+    const kb = p => +readFileSync(`/proc/${p}/smaps_rollup`, 'utf8').match(/^Pss:\s+(\d+) kB/m)[1]
+    return Math.round(pids.reduce((sum, p) => sum + kb(p), 0) / 1024)
+  }
   const out = execFileSync('footprint', pids.flatMap(p => ['-p', `${p}`])).toString()
   const unit = { KB: 1 / 1024, MB: 1, GB: 1024 }
   return Math.round([...out.matchAll(/Footprint: ([\d.]+) (KB|MB|GB)/g)].reduce((s, m) => s + m[1] * unit[m[2]], 0))
