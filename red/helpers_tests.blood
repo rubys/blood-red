@@ -10,3 +10,28 @@ test "times are stored and shown as Rails does" {
     assert json_time("2026-12-24 14:13:07.618350") == "2026-12-24T14:13:07.618Z"
     provide { std.sys.Clock.Fixed } { assert db_now() == "1970-01-01 00:00:00.000000" }
 }
+
+@derive(std.Json, Eq, Show)
+priv struct Rating { heat_id: i64, value: Option<str>, comments: std.FieldPatch<str> = .Unchanged }
+
+priv fn with_body(body: str) -> Context {
+    Context { resource: 0, action: .Create, json: false, notice: "", host: "localhost", ids: [], form: [], query: [], body: body.clone() }
+}
+
+test "a JSON body is read as a type, and one that doesn't fit is answered with 422" {
+    let r = with_body(r#"{"heat_id":3,"comments":null,"extra":1}"#).decode<Rating>()?
+    assert r == Rating { heat_id: 3, value: .None, comments: .Clear }
+    assert with_body(r#"{"heat_id":3}"#).decode<Rating>()?.comments == .Unchanged
+    for (body, field) in [(r#"{"heat_id":"3"}"#, "heat_id"), (r#"{"value":"G"}"#, "heat_id"), (r#"{"heat_id":3,"value":1}"#, "value")] {
+        match try { with_body(body).decode<Rating>()? } {
+            .Ok(_) => assert false,
+            .Err(a) => {
+                assert a.answer.status == 422
+                let text = match a.answer.body { .Text(t) => t, .Bytes(b) => std.bytes.to_str(b) ?? "", _ => "" }
+                let sent = std.json.Value.parse(text)?
+                assert sent.get("field")?.as_str() == .Some(field.clone())
+            },
+        }
+    }
+    match try { with_body("not json").decode<Rating>()? } { .Ok(_) => assert false, .Err(a) => assert a.answer.status == 422 }
+}

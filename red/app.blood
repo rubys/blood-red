@@ -155,6 +155,19 @@ pub fn Context.query(c: Context, name: str) -> str { http.Form.get_cloned(c.quer
 /// The request's body as text, for one that isn't a form, such as JSON.
 pub fn Context.body(c: Context) -> str { c.body.clone() }
 
+/// The request's JSON body read as `T`, usually a struct with `@derive(std.Json)`: missing
+/// `Option` fields are `.None`, unknown keys are skipped, and a `std.FieldPatch` field tells a
+/// missing key from `null`. A body that doesn't fit fails with the answer to give it: 422, and
+/// JSON naming the first field that doesn't (`error`, `field`, `expected`).
+pub fn Context.decode<T: std.Json>(c: Context) -> T fails { http.Answered } {
+    try { std.json.decode<T>(c.body)? } catch {
+        b => fail http.Answered { answer: http.Response.json(422, BadBody { error: b.format(), field: b.field.clone(), expected: b.expected.clone() }) },
+    }
+}
+
+@derive(std.Json)
+priv struct BadBody { error: str, field: Option<str>, expected: str }
+
 /// Answers with a page that has shown `c.notice`, so that it isn't shown again.
 pub fn Context.page(c: Context, move body: http.SafeHtml) -> http.Response {
     let res = http.Response.html(200, move body)
