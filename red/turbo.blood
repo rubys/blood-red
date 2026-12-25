@@ -25,6 +25,36 @@ pub fn broadcast(topic: str, move message: http.SafeHtml) needs { Cable } {
     Cable.broadcast(topic, message.into_str())
 }
 
+/// A [[Cable]] that holds what is broadcast inside its `provide` until the block is over, then sends
+/// it, in order, through the [[Cable]] outside, or, if the block fails, drops it. Put it around a
+/// transaction, and pages hear of the changes once they are committed, and never of ones rolled
+/// back: what Rails does with broadcasts made in `after_save`.
+///
+/// ```blood
+/// provide { red.Cable.Held } {
+///     sql.tx_write(|mut tx| { ... })?
+/// }
+/// ```
+pub layer Cable.Held: Cable needs { Cable } {
+    let held: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new<Vec<(str, str)>>([])
+    defer send_held(held)
+    errdefer drop_held(held)
+
+    fn broadcast(topic: str, message: str) {
+        held.with(|mut l: Vec<(str, str)>| { l.push((topic.clone(), message.clone())) })
+    }
+    ..
+}
+
+priv fn send_held(held: std.sync.Mutex<Vec<(str, str)>>) needs { Cable } {
+    let all = held.with(|mut l: Vec<(str, str)>| std.mem.replace(mut l, []))
+    for m in all { Cable.broadcast(m.0, m.1) }
+}
+
+priv fn drop_held(held: std.sync.Mutex<Vec<(str, str)>>) {
+    let _ = held.with(|mut l: Vec<(str, str)>| std.mem.replace(mut l, []))
+}
+
 /// What tests read back from [[Cable.Log]].
 pub service Sent {
     /// The topics and messages broadcast since the last call.

@@ -90,6 +90,37 @@ test "changes to a live model are broadcast to its topic" {
     }
 }
 
+priv fn make_two_in_a_transaction(then_fail: bool) needs { Cable, Sent, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    provide { Cable.Held } {
+        sql.tx_write(|mut tx: sql.Tx| {
+            let id = tx.id()
+            provide { sql.InTx(id) } { make_two(then_fail)? }
+        })?
+    }
+}
+
+priv fn make_two(then_fail: bool) needs { Cable, Sent, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let _ = TeamMember.create(7, TeamMember.Draft { name: "Al" })?
+    // Nothing is sent while the transaction is open.
+    assert Sent.take().is_empty()
+    let _ = TeamMember.create(7, TeamMember.Draft { name: "Bo" })?
+    if then_fail { fail sql.Error.Constraint }
+}
+
+test "inside Cable.Held, broadcasts wait for the transaction, and a rollback drops them" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Cable.Log } {
+        create_tables()?
+        make_two_in_a_transaction(false)?
+        let sent = Sent.take()
+        assert sent.map({ m => m.0.clone() }) == ["team_7", "team_7"]
+        assert sent[1].1.contains("<i>Bo</i>")
+        let failed: Option<()> = try make_two_in_a_transaction(true)
+        assert failed is .None
+        assert Sent.take().is_empty()
+        assert children<TeamMember>(7)?.len() == 2
+    }
+}
+
 /// A table another program made, with a column named after an SQL keyword.
 @derive(sql.Row, Model, Eq, Show)
 @red.Model(table: "heats", order: "number, id")
