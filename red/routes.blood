@@ -1,0 +1,199 @@
+/// Routes bound to the code that answers them: `@derive(red.Routes)` on a service.
+///
+/// ```blood
+/// @derive(red.Routes)
+/// pub service Pages {
+///     @red.get(path: "/articles/{id}")
+///     fn article(c: red.Context, id: str) -> http.Response fails { sql.Error, std.NotFound }
+/// }
+///
+/// pub layer Pages.Live: Pages needs { sql.Db } {
+///     fn article(c: red.Context, id: str) -> http.Response fails { sql.Error, std.NotFound } { ... }
+/// }
+/// ```
+///
+/// Each operation names its method and path. A parameter of type [[Context]] gets the request,
+/// and a `str` parameter gets the path parameter of its name, as written. The derive writes
+/// `Pages.draw(mut b)`, for a [[Site]]'s `draw`, and `Pages.act(c)`, for its `act`, which calls the
+/// operation the route belongs to. The layer that answers is the app's, with whatever services it
+/// needs: a route with no answer doesn't compile. (Closures can't be kept, and a function pointer
+/// can't use services, so the handlers are a service's operations, as `@derive(http.Api)` has them.)
+namespace red
+
+/// `@red.get(path: "...")`: the operation answers `GET` there.
+pub trait get {}
+/// `@red.post(path: "...")`.
+pub trait post {}
+/// `@red.patch(path: "...")`.
+pub trait patch {}
+/// `@red.put(path: "...")`.
+pub trait put {}
+/// `@red.delete(path: "...")`.
+pub trait delete {}
+
+@deriver(
+    red.derive_routes,
+    outputs: ["fn {T}.draw", "fn {T}.act"],
+    uses: [
+        red.get, red.post, red.patch, red.put, red.delete,
+        red.Context,
+        red.internal.bind, red.internal.bound, red.internal.segment, red.internal.unbound,
+        http.RouterBuilder, http.Response,
+    ],
+)
+pub trait Routes {}
+
+/// An operation's route.
+priv struct Bound {
+    op: str,
+    method: str,
+    path: str,
+    /// For each parameter: `.None` for the request, or the path parameter's place from the end.
+    args: Vec<Option<u64>>,
+    fails: bool,
+}
+
+/// The names of `path`'s `{name}`s, in order.
+priv fn placeholders(path: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let bytes: [u8] = path
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == '{' {
+            let j = i + 1
+            while j < bytes.len() && bytes[j] != '}' { j = j + 1 }
+            names.push(path[i + 1..j].clone())
+            i = j
+        }
+        i = i + 1
+    }
+    names
+}
+
+test "a path's placeholders" {
+    assert placeholders("/scores/{judge}/heat/{heat}") == ["judge", "heat"]
+    assert placeholders("/public/heats") == []
+}
+
+priv fn is_def(s: std.meta.Schema, ty: std.meta.Ty, def: std.meta.Def) -> bool {
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def: d, .. } => d.id == def.id,
+        _ => false,
+    }
+}
+
+priv fn plan(s: std.meta.Schema) -> Vec<Bound> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail refuse("", "@derive(red.Routes) goes on a service, whose operations answer the routes")
+    }
+    let context = use_of(s, "red.Context")?
+    let methods: Vec<(std.meta.Def, str)> = [
+        (use_of(s, "red.get")?, "GET"), (use_of(s, "red.post")?, "POST"), (use_of(s, "red.patch")?, "PATCH"),
+        (use_of(s, "red.put")?, "PUT"), (use_of(s, "red.delete")?, "DELETE"),
+    ]
+    let out: Vec<Bound> = []
+    for op in ops {
+        let name = op.sig.name.clone()
+        let method = ""
+        let path = ""
+        for a in op.attrs {
+            for m in methods {
+                if a.by.id == m.0.id {
+                    if method != "" { fail refuse(name, "an operation answers one route") }
+                    method = m.1.clone()
+                    path = std.meta.attr_str(a.args, "path", "")?
+                }
+            }
+        }
+        if method == "" { fail refuse(name, "give it a route: @red.get(path: \"...\"), or post, patch, put or delete") }
+        if path == "" { fail refuse(name, "the route needs a path") }
+        let names = placeholders(path)
+        let args: Vec<Option<u64>> = []
+        for p in op.sig.params {
+            if is_def(s, p.ty, context) { args.push(.None); continue }
+            let at = 0u64
+            let found = false
+            for k in 0..names.len() { if names[k] == p.name { at = k; found = true } }
+            if !found || !(s.types[p.ty.id] is std.meta.TyNode.Str) {
+                fail refuse(name, "parameter `${p.name}` is neither a red.Context nor a `str` named in the path")
+            }
+            args.push(.Some(names.len() - 1 - at))
+        }
+        out.push(Bound { op: name, method, path, args, fails: op.sig.fails.len() > 0 })
+    }
+    out
+}
+
+priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let routes = plan(s)?
+    let owner = std.meta.def_info(s, s.target).name.clone()
+    let b = std.meta.builder(s)
+    let context = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: use_of(s, "red.Context")?, args: [] })
+    let builder = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: use_of(s, "http.RouterBuilder")?, args: [] })
+    let response = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: use_of(s, "http.Response")?, args: [] })
+    let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let index_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
+    let service = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let bind = use_of(s, "red.internal.bind")?
+    let bound = use_of(s, "red.internal.bound")?
+    let segment = use_of(s, "red.internal.segment")?
+    let unbound = use_of(s, "red.internal.unbound")?
+    let p0 = std.meta.param(mut b, 0)
+
+    // draw: each route, numbered by its place.
+    let stmts: Vec<std.meta.Expr> = []
+    for i in 0..routes.len() {
+        let r = routes[i].clone()
+        let n = std.meta.u64_lit(mut b, i)
+        stmts.push(quote { $bind(mut $p0, $(r.method), $(r.path), $n)? })
+    }
+    let draw_body = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: false, tail: std.meta.unit(mut b) })
+
+    // act: the operation for the route.
+    let chain = quote { $unbound()? }
+    let i = routes.len()
+    while i > 0 {
+        i = i - 1
+        let r = routes[i].clone()
+        let args: Vec<std.meta.CallArg> = []
+        for a in r.args {
+            match a {
+                .None => args.push(std.meta.read_arg(p0)),
+                .Some(back) => {
+                    let k = std.meta.u64_lit(mut b, back)
+                    args.push(std.meta.read_arg(quote { $segment($p0, $k) }))
+                },
+            }
+        }
+        let call = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: r.op.clone(), args })
+        let answer = if r.fails { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call }) } else { call }
+        let cond = std.meta.eq_local_uint(mut b, "red_route", i)
+        chain = std.meta.if_expr(mut b, cond, answer, chain)
+    }
+    let act_body = std.meta.push_expr(mut b, std.meta.ExprNode.Let { ty: index_ty, value: quote { $bound($p0) }, name: "red_route", body: chain })
+
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Fn {
+            name: "$owner.draw",
+            params: [std.meta.ParamSig { name: "b", ty: builder, convention: .Inout, attrs: [], refined: .None }],
+            return_type: unit, needs: [], overflow: .Default, body: draw_body,
+        },
+        std.meta.Item.Fn {
+            name: "$owner.act",
+            params: [std.meta.ParamSig { name: "c", ty: context, convention: .Read, attrs: [], refined: .None }],
+            return_type: response, needs: [service], overflow: .Default, body: act_body,
+        },
+    ]
+    std.meta.items(b, items)
+}
+
+/// Deriver entry point referenced by `@deriver(red.derive_routes, ...)` on [[Routes]].
+@budget(max_steps: 2000000)
+pub fn derive_routes(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

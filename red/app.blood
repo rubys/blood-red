@@ -41,6 +41,10 @@ pub const MAX_CUSTOM: u32 = 47
 /// The largest number a resource can have.
 pub const MAX_RESOURCE: u32 = 65_535
 
+// Routes a `@derive(Routes)` service declares are BOUND plus their place in it.
+priv const BOUND: u32 = 0xFFFE_0000
+priv const NOT_BOUND: u64 = std.u64.MAX
+
 priv const ASSET: u32 = 0xFFFF_0002
 priv const PUBLIC: u32 = 0xFFFF_0003
 priv const MAX_FILE: u64 = 16_777_216
@@ -121,6 +125,8 @@ pub struct Context {
     priv form: Vec<(str, str)>,
     priv query: Vec<(str, str)>,
     priv body: str,
+    /// Which route of a `@derive(Routes)` service this is, or NOT_BOUND.
+    priv bound: u64 = NOT_BOUND,
 }
 
 /// The id at the end of the path.
@@ -226,7 +232,8 @@ priv fn context(req: http.Request) -> Context fails { std.NotFound } {
     let form = http.Form.parse(body)
     let query = http.Form.parse(http.query_text(req.rx.view_of(), req.head))
     let route = req.route_id % STRIDE
-    let action: Action = match route {
+    let bound: u64 = if req.route_id >= BOUND && req.route_id < ASSET { (req.route_id - BOUND).to_u64() } else { NOT_BOUND }
+    let action: Action = if bound != NOT_BOUND { .Custom(0) } else { match route {
         INDEX | INDEX_JSON | ROOT => .Index,
         NEW => .New,
         CREATE => .Create,
@@ -240,7 +247,7 @@ priv fn context(req: http.Request) -> Context fails { std.NotFound } {
             "delete" if route != POST_PATCH => .Destroy,
             _ => fail std.NotFound {},
         },
-    }
+    } }
     let ids: Vec<str> = []
     while req.param(ids.len()) is .Some(id) { ids.push(id.clone()) }
     let notice = ""
@@ -255,8 +262,31 @@ priv fn context(req: http.Request) -> Context fails { std.NotFound } {
         form,
         query,
         body: body.clone(),
+        bound,
     }
 }
+
+/// Routes `method` and `path` to the `index`th operation of a `@derive(Routes)` service. Called
+/// by what the derive writes.
+pub fn red.internal.bind(mut b: http.RouterBuilder, method: str, path: str, index: u64) fails { http.RouteConflict } {
+    let m: http.Method = match method {
+        "POST" => .Post,
+        "PATCH" => .Patch,
+        "PUT" => .Put,
+        "DELETE" => .Delete,
+        _ => .Get,
+    }
+    b.add(m, path, BOUND + index.to_u32())?
+}
+
+/// Which operation of a `@derive(Routes)` service `c` is for, or a number past them all.
+pub fn red.internal.bound(c: Context) -> u64 { c.bound }
+
+/// The path parameter `back` places from the end, as written.
+pub fn red.internal.segment(c: Context, back: u64) -> str { c.segment(back) }
+
+/// The answer for a route no operation has: there isn't one.
+pub fn red.internal.unbound() -> http.Response fails { std.NotFound } { fail std.NotFound {} }
 
 priv fn public_file(req: http.Request, path: str) -> http.Response needs { std.sys.Fs } fails { std.NotFound } {
     let res = http.open_static_file(std.path.OsPath.from_str("public"), path, req).into_response(MAX_FILE)

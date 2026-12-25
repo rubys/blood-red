@@ -1,0 +1,49 @@
+namespace red
+
+/// Where the greeting comes from, so the routes' layer has a service to need.
+priv service Greeting { fn word() -> str }
+priv layer Greeting.Hi: Greeting { fn word() -> str { "hi" } }
+
+@derive(Routes)
+priv service Pages {
+    @red.get(path: "/")
+    fn home() -> http.Response
+
+    @red.get(path: "/judges/{judge}/heats/{heat}")
+    fn heat(c: Context, judge: str, heat: str) -> http.Response fails { std.NotFound }
+
+    @red.post(path: "/judges/{judge}")
+    fn post(judge: str, c: Context) -> http.Response
+}
+
+priv layer Pages.Live: Pages needs { Greeting } {
+    fn home() -> http.Response { http.Response.text(200, Greeting.word()) }
+    fn heat(c: Context, judge: str, heat: str) -> http.Response fails { std.NotFound } {
+        if heat == "0" { fail std.NotFound {} }
+        http.Response.text(200, "${Greeting.word()} $judge $heat ${c.query("x")}")
+    }
+    fn post(judge: str, c: Context) -> http.Response { http.Response.text(200, "posted $judge ${c.body()}") }
+}
+
+priv layer PagesSite: Site needs { Greeting } {
+    fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } { Pages.draw(mut b)? }
+    fn act(c: Context) -> http.Response fails { sql.Error, std.NotFound } {
+        provide { Pages.Live } { Pages.act(c)? }
+    }
+    fn error_page(title: str, text: str) -> http.SafeHtml { html"<h1>$title</h1><p>$text</p>" }
+}
+
+test "a service's routes answer with its operations" {
+    provide { std.sys.SystemStdio, std.sys.Fs.Empty, Greeting.Hi, PagesSite, App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let home = srv.get("/")
+        assert home.status == 200u16 && home.body_text()? == "hi"
+        let heat = srv.get("/judges/7/heats/3.5?x=y")
+        assert heat.body_text()? == "hi 7 3.5 y"
+        let gone = srv.get("/judges/7/heats/0")
+        assert gone.status == 404u16 && gone.body_text()?.contains("Not found")
+        let posted = srv.call(http.TestReq.post("/judges/9").body_text("b=1").header("Sec-Fetch-Site", "same-origin"))
+        assert posted.body_text()? == "posted 9 b=1"
+        assert srv.get("/nowhere").status == 404u16
+    }
+}
