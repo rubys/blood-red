@@ -130,6 +130,27 @@ times how long an edit takes to reach the page and the tests.
 - Changes are protected by the browser's `Sec-Fetch-Site` and `Origin` headers, not form tokens.
 - There is no login, session or HTTPS. Nothing here has had a security review.
 
+## To do
+
+These come from porting Red Ballroom, and each would remove code that it repeats.
+
+- [ ] **Typed path parameters in `@derive(red.Routes)`.** Let an operation take `judge: i64` or
+  `heat: f64` as well as `str`, and have the derive parse them. Handlers now read segments by
+  position with `c.segment(n)` and parse them in three different ways. Parse the way Rails' `to_i`
+  does, so `16-x` is 16, rather than answering 404.
+- [ ] **One call for a write transaction and its broadcasts.** Every write is now
+  `provide { red.Cable.Held } { sql.tx_write(...)? }`. Leave out the outer part and the broadcasts
+  go out before the commit, or after a rollback.
+- [ ] **Response helpers:** `redirect(location)`, `.no_store()`, and bytes with a content type.
+- [ ] **Ask Blood for a way to use `http.Api`.** It does what `red.Routes` does, but every failure
+  must implement `http.Status`, `sql.Error` doesn't, and an app can't add that. There is also no
+  hook for the app's own error page. Search the issues first.
+- [ ] **Models generated from a Rails `schema.rb`**, once more models are ported.
+- [ ] **The offline scoring sync, made general**, once a second use shows which parts are general.
+
+Each route is written twice, in the service and in the layer that answers it. Blood declares
+services and their layers apart, so this isn't on the list.
+
 ## Next steps
 
 1. Worker threads and reading connections, with counts in `red.Config`, once blood#3807 is done.
