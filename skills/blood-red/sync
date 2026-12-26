@@ -1,0 +1,28 @@
+#!/bin/sh
+# Regenerates the signatures in SKILL.md from the code, between its BEGIN and END GENERATED
+# markers, so that section can't drift. Run from anywhere, after changing a public signature:
+#
+#   skills/blood-red/sync
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+skill="$here/SKILL.md"
+sigs=$(mktemp)
+trap 'rm -f "$sigs" "$sigs.new"' EXIT
+
+(cd "$root" && blood map --sig red/*.blood html/*.blood) \
+  | grep -v -e 'red\.internal\.' -e '^  impl ' -e '_tests\.blood:' -e '^  test ' -e 'derive_model\|derive_routes' \
+  | grep -v '^$' > "$sigs"
+
+awk -v sigs="$sigs" '
+  /<!-- BEGIN GENERATED: signatures -->/ {
+    print; print "```text"
+    while ((getline line < sigs) > 0) print line
+    print "```"; skip = 1; next
+  }
+  /<!-- END GENERATED: signatures -->/ { skip = 0 }
+  !skip { print }
+' "$skill" > "$sigs.new"
+mv "$sigs.new" "$skill"
+trap 'rm -f "$sigs"' EXIT
+echo "updated $skill"

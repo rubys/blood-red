@@ -1,0 +1,107 @@
+/// The patterns `skills/blood-red/SKILL.md` teaches, compiled and run, so the skill can't drift
+/// from the code. Each block the skill shows is copied from here; change both together.
+namespace red
+
+// ---- A table another program owns: read into plain structs, written with SQL ----------------
+
+priv fn skill_tables() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE marks (id INTEGER PRIMARY KEY, heat INTEGER NOT NULL, value TEXT, updated_at TEXT)")?
+}
+
+/// A JSON body, as a type: missing `Option` fields are `.None`, unknown keys are skipped.
+@derive(std.Json, Eq, Show)
+priv struct MarkIn { value: Option<str> }
+
+/// One row, read by `sql.query_as` and written as JSON by the same derive.
+@derive(sql.Row, std.Json, Eq, Show)
+priv struct MarkRow { id: i64, heat: i64, value: Option<str> }
+
+// ---- Routes bound to the operations that answer them --------------------------------------
+
+@derive(Routes)
+priv service Marks {
+    @red.get(path: "/heats/{heat}/marks")
+    fn index(heat: str) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/heats/{heat}/marks")
+    fn create(c: Context, heat: str) -> http.Response fails { sql.Error, std.NotFound }
+}
+
+priv layer Marks.Live: Marks needs { Cable, sql.Db, std.sys.Clock } {
+    fn index(heat: str) -> http.Response fails { sql.Error, std.NotFound } {
+        let n = std.num.parse_i64(heat) ?? fail std.NotFound {}
+        http.Response.json(200, sql.query_as<MarkRow>("SELECT id, heat, value FROM marks WHERE heat = ? ORDER BY id", [sql.int(n)])?)
+    }
+
+    fn create(c: Context, heat: str) -> http.Response fails { sql.Error, std.NotFound } {
+        let n = std.num.parse_i64(heat) ?? fail std.NotFound {}
+        // `decode` fails with the 422 to give; `act` can't fail that way, so answer with it here.
+        let mark = match try { c.decode<MarkIn>()? } { .Ok(m) => m, .Err(a) => return a.answer }
+        // Broadcasts wait for the commit and are dropped on a rollback. The work is a named
+        // function inside `provide { sql.InTx(id) }`: queries written in the block itself would
+        // keep the services of where the block was written, and go around the transaction.
+        let id = provide { Cable.Held } {
+            sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                let t: u64 = tx.id()
+                provide { sql.InTx(t) } { add_mark(n, mark)? }
+            })?
+        }
+        http.Response.json(201, MarkRow { id, heat: n, value: mark.value })
+    }
+}
+
+/// The transaction's work: plain `sql.*` calls, which `sql.InTx` puts inside it.
+priv fn add_mark(heat: i64, mark: MarkIn) -> i64 needs { Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id = sql.scalar<i64>("INSERT INTO marks (heat, value, updated_at) VALUES (?, ?, ?) RETURNING id",
+        [sql.int(heat), mark.value.to_val()?, sql.text(db_now())])?
+    broadcast("heat_$heat", turbo_stream("append", "marks", html"<li id=\"mark_$id\">${mark.value ?? ""}</li>"))
+    id
+}
+
+priv layer MarksSite: Site needs { Cable, sql.Db, std.sys.Clock } {
+    fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } { Marks.draw(mut b)? }
+    fn act(c: Context) -> http.Response fails { sql.Error, std.NotFound } {
+        provide { Marks.Live } { Marks.act(c)? }
+    }
+    fn error_page(title: str, text: str) -> http.SafeHtml { html"<h1>$title</h1><p>$text</p>" }
+}
+
+// ---- Testing the whole app in memory ------------------------------------------------------
+
+priv const JSON: str = "Content-Type: application/json\r\n"
+
+priv fn body_of(res: http.Response) -> str {
+    match res.body { .Text(t) => t.clone(), .Bytes(b) => std.text.from_utf8(b) ?? "", _ => "" }
+}
+
+test "skill: a JSON post is decoded, written in a transaction, and broadcast after it commits" {
+    provide { std.sys.Host, sql.sqlite.Memory, Cable.Log, MarksSite, App } {
+        skill_tables()?
+        let made = http.call(.Post, "/heats/3/marks", JSON, r#"{"value":"GH"}"#)
+        assert made.status == 201
+        assert body_of(made) == r#"{"id":1,"heat":3,"value":"GH"}"#
+        let sent = Sent.take()
+        assert sent.len() == 1 && sent[0].0 == "heat_3" && sent[0].1.contains("<li id=\"mark_1\">GH</li>")
+        assert body_of(http.call(.Get, "/heats/3/marks")) == r#"[{"id":1,"heat":3,"value":"GH"}]"#
+    }
+}
+
+test "skill: a body that doesn't fit is refused with 422, and nothing is written or sent" {
+    provide { std.sys.Host, sql.sqlite.Memory, Cable.Log, MarksSite, App } {
+        skill_tables()?
+        let refused = http.call(.Post, "/heats/3/marks", JSON, r#"{"value":7}"#)
+        assert refused.status == 422
+        assert body_of(refused).contains("\"field\":\"value\"")
+        assert Sent.take().is_empty()
+        assert body_of(http.call(.Get, "/heats/3/marks")) == "[]"
+    }
+}
+
+test "skill: a path parameter that isn't a number is a 404, and a cross-site post is a 403" {
+    provide { std.sys.Host, sql.sqlite.Memory, Cable.Log, MarksSite, App } {
+        skill_tables()?
+        assert http.call(.Get, "/heats/x/marks").status == 404
+        let forged = http.call(.Post, "/heats/3/marks", "${JSON}Sec-Fetch-Site: cross-site\r\n", r#"{"value":"GH"}"#)
+        assert forged.status == 403
+    }
+}
