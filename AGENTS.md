@@ -26,8 +26,8 @@ blood build --dev blog.main -o examples/blog/bin/blog
 ```
 
 - **The blog against Rails:** `examples/blog/bin/compare`, after the setup in the README's "Compare
-  it with Rails". The blog's pages, refused forms and live updates must match the Rails blog in
-  `examples/blog/reference/`; the README lists the known differences.
+  it with Rails". The blog's pages, refused forms and live updates must match the Rails blog
+  that `examples/blog/reference/create-blog` generates; the README lists the known differences.
 - **Speed:** `bench/` (see `bench/README.md`). Run it when a change could affect requests per
   second, latency or memory.
 
@@ -66,6 +66,7 @@ blood build --dev blog.main -o examples/blog/bin/blog
   protocol), `Cable.Held`, `Cable.Log`, Turbo Streams.
 - `red/helpers.blood`: view helpers. `red/serve.blood`: `Config` and `serve`.
 - `html/`: the `html"..."` literal, which escapes what goes into it.
-- `examples/blog/`: the Rails blog demo, and its Rails reference and comparison.
+- `examples/blog/`: the Rails blog demo, the script that generates its Rails reference, and the
+  comparison.
 - `bench/`: the benchmark against Rails.
 - `skills/blood-red/`: the skill for app authors and its `sync` script.

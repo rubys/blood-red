@@ -210,8 +210,9 @@ Start it from the app's directory: it serves `public/` and writes `storage/` rel
 
 Blood Red exists to match Rails, so the strongest check is Rails itself, queried live:
 
-- `examples/blog/bin/compare` fetches the same pages from the Rails blog in
-  `examples/blog/reference/` and from this one, and compares them.
+- `examples/blog/bin/compare` fetches the same pages from a running Rails blog and from this one,
+  and compares them. The Rails blog isn't in the repo: `examples/blog/reference/create-blog`
+  generates it (the README's "Compare it with Rails" has the steps).
 - Red Ballroom's `bin/compare-*` do the same against showcase, over hundreds of real databases,
   copying each one first and comparing pages, JSON, written rows and broadcasts.
 
