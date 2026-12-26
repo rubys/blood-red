@@ -98,7 +98,8 @@ priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, key_table: str, mut co
         .Count
     } else if parent {
         .Parent
-    } else if f.name == "created_at" || f.name == "updated_at" {
+    } else if (f.name == "created_at" || f.name == "updated_at") && is_type(s, f.ty, true) {
+        // An `Option<str>` time is only read.
         .Time
     } else if is_type(s, f.ty, true) {
         .Text
@@ -109,7 +110,7 @@ priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, key_table: str, mut co
     }
     let text = kind is .Text | .Time
     if !(kind is .Data) && !is_type(s, f.ty, text) {
-        fail refuse(f.name, if text { "created_at and updated_at must be str" } else { "this red.Model field must be i64" })
+        fail refuse(f.name, "this red.Model field must be i64")
     }
     if (presence || min_length != 0) && !(kind is .Text) { fail refuse(f.name, "only a field a person sets can be validated") }
     if !columns.is_empty() { columns.push(", ") }
@@ -118,7 +119,14 @@ priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, key_table: str, mut co
         if parts.len() != 2 || !is_name(parts[0]) || !is_name(parts[1]) { fail refuse(f.name, "count_of must look like `comments.article_id`") }
         columns.push("(SELECT count(*) FROM ${parts[0]} WHERE $count = $key_table.id) AS ")
     }
-    // Quoted, because showcase-style schemas have columns named `order`.
+    // Quoted, because showcase-style schemas have columns named `order`. `column` reads a column
+    // under the field's name, for one such as `type` that can't be a field's.
+    let column = std.meta.attr_str(f.attrs, "column", "")?
+    if column != "" {
+        if !is_name(column) { fail refuse(f.name, "`column` needs a lowercase name") }
+        if !(kind is .Data) { fail refuse(f.name, "only a column that is read can be renamed") }
+        columns.push("\"$column\" AS ")
+    }
     columns.push("\"${f.name}\"")
     Planned { name: f.name.clone(), kind, presence, min_length: min_length.to_u64() }
 }
@@ -131,7 +139,7 @@ priv fn plan_model(s: std.meta.Schema) -> ModelPlan fails { std.meta.Refused } {
     if info.type_args.len() != 0 { fail refuse("", "red.Model doesn't support generic structs") }
     let attrs = std.meta.def_attrs(s, s.target)
     for a in attrs {
-        if a.key == "presence" || a.key == "min_length" || a.key == "belongs_to" || a.key == "count_of" {
+        if a.key == "presence" || a.key == "min_length" || a.key == "belongs_to" || a.key == "count_of" || a.key == "column" {
             fail refuse("", "`${a.key}` goes on a field")
         }
     }

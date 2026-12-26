@@ -1,0 +1,97 @@
+/// Rows loaded once and looked up in memory, as Rails' `includes` preloads associations: where
+/// Rails writes `heat.entry.lead`, load the tables and write `people.get(entries.get(h.entry_id)?.lead_id)`.
+///
+/// - [[Table]]: a model's rows by id, for `belongs_to`. `Table.load<Person>()` reads them all;
+///   `Table.of(rows)` takes rows already read.
+/// - [[Index]]: rows by a column that holds another row's id, for `has_many` and `has_one`:
+///   `formations.index({ f => .Some(f.solo_id) })`, then `.many(solo.id)` or `.one(solo.id)`.
+///
+/// Rows keep the order they were read in, which is the model's `order` for `load`.
+namespace red
+
+pub struct Table<T> {
+    pub rows: Vec<T>,
+    by_id: Map<i64, u64>,
+}
+
+pub fn Table.of<T: Model>(move rows: Vec<T>) -> Table<T> {
+    let by_id = Map.new<i64, u64>()
+    for i in 0..rows.len() { by_id.insert(Model.id_of<T>(rows[i]), i) }
+    Table { rows, by_id }
+}
+
+/// Every row of the model's table, in its `order`.
+pub fn Table.load<T: sql.Row + Model>() -> Table<T> needs { sql.Db } fails { sql.Error } {
+    Table.of<T>(red.internal.all<T>()?)
+}
+
+/// The rows `condition` (SQL after `WHERE`, with `?` for each of `params`) picks, in the model's
+/// `order`.
+pub fn Table.load_where<T: sql.Row + Model>(condition: str, params: [sql.Val]) -> Table<T> needs { sql.Db } fails { sql.Error } {
+    Table.of<T>(sql.query_as<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} WHERE $condition ORDER BY ${Model.order<T>()}", params)?)
+}
+
+pub fn Table.len<T>(t: Table<T>) -> u64 { t.rows.len() }
+
+pub fn Table.has<T>(t: Table<T>, id: i64) -> bool { t.by_id.contains(id) }
+
+/// The row `id`: `belongs_to`, which is `nil` for a missing row.
+pub fn Table.get<T: Clone>(t: Table<T>, id: i64) -> Option<T> {
+    match t.by_id.lookup(id) { .Some(i) => .Some(t.rows[i].clone()), .None => .None }
+}
+
+/// The row an optional column names: `belongs_to ..., optional: true`.
+pub fn Table.find<T: Clone>(t: Table<T>, id: Option<i64>) -> Option<T> {
+    match id { .Some(n) => t.get(n), .None => .None }
+}
+
+/// The rows `ids` name that exist, in the order of `ids`, each once.
+pub fn Table.only<T: Clone>(t: Table<T>, ids: [i64]) -> Vec<T> {
+    let seen = Set.new<i64>()
+    let out: Vec<T> = []
+    for id in ids {
+        if !seen.insert(id) { continue }
+        if t.by_id.lookup(id) is .Some(i) { out.push(t.rows[i].clone()) }
+    }
+    out
+}
+
+/// Rows by the id `key` reads from each: `.None` leaves a row out.
+pub fn Table.index<T: Clone>(t: Table<T>, key: |T| -> Option<i64>) -> Index<T> {
+    index_rows(t.rows, key)
+}
+
+pub struct Index<T> {
+    rows: Vec<T>,
+    by_key: Map<i64, Vec<u64>>,
+}
+
+/// [[Table.index]] for rows that aren't a [[Table]].
+pub fn index_rows<T: Clone>(rows: [T], key: |T| -> Option<i64>) -> Index<T> {
+    let kept: Vec<T> = []
+    let by_key = Map.new<i64, Vec<u64>>()
+    for row in rows {
+        let .Some(k) = key(row) else { continue }
+        let at = kept.len()
+        kept.push(row.clone())
+        match by_key.lookup(k) {
+            .Some(list) => { list.push(at); by_key.insert(k, move list) }
+            .None => by_key.insert(k, [at]),
+        }
+    }
+    Index { rows: kept, by_key }
+}
+
+/// The rows whose key is `id`, in the order they were read: `has_many`.
+pub fn Index.many<T: Clone>(x: Index<T>, id: i64) -> Vec<T> {
+    let out: Vec<T> = []
+    if x.by_key.lookup(id) is .Some(list) { for i in list { out.push(x.rows[i].clone()) } }
+    out
+}
+
+/// The first of them: `has_one`.
+pub fn Index.one<T: Clone>(x: Index<T>, id: i64) -> Option<T> {
+    match x.by_key.lookup(id) { .Some(list) => .Some(x.rows[list[0]].clone()), .None => .None }
+}
+
+pub fn Index.has<T>(x: Index<T>, id: i64) -> bool { x.by_key.contains(id) }

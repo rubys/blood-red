@@ -147,3 +147,17 @@ test "read-only fields come from columns a draft never sets" {
         assert Heat.draft_of(heats[0]).category == "Open"
     }
 }
+
+@derive(sql.Row, Model, Eq, Show)
+@red.Model(table: "pieces")
+struct Piece {
+    id: i64,
+    @red.Model(column: "type") kind: Option<str>,
+}
+
+test "a field can read a column of another name" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE pieces(id INTEGER PRIMARY KEY, type TEXT); INSERT INTO pieces VALUES (1, 'Rook')")?
+        assert Piece.find(1)?.kind == .Some("Rook")
+    }
+}

@@ -1,0 +1,54 @@
+/// Preloaded tables: rows by id and by a column that holds another row's id.
+namespace red
+
+@derive(sql.Row, Model, Eq, Show)
+@red.Model(table: "players", order: "name, id")
+struct Player {
+    id: i64,
+    name: Option<str>,
+    @red.Model(column: "type") kind: Option<str>,
+}
+
+@derive(sql.Row, Model, Eq, Show)
+@red.Model(table: "goals")
+struct Goal {
+    id: i64,
+    player_id: i64,
+    assist_id: Option<i64>,
+}
+
+priv fn table_fixture() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE players(id INTEGER PRIMARY KEY, name TEXT, type TEXT);
+        INSERT INTO players VALUES (1, 'Zed', 'Forward'), (2, 'Amy', 'Keeper'), (3, 'Bo', 'Forward');
+        CREATE TABLE goals(id INTEGER PRIMARY KEY, player_id INTEGER NOT NULL, assist_id INTEGER);
+        INSERT INTO goals VALUES (1, 3, 1), (2, 1, NULL), (3, 3, 9)
+        """)?
+}
+
+test "a table finds rows by id, in the model's order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        table_fixture()?
+        let players = Table.load<Player>()?
+        assert players.rows.map({ p => p.id }) == [2, 3, 1]
+        assert players.get(3).map({ move p => p.kind }) == .Some(.Some("Forward"))
+        assert players.get(9) is .None
+        assert players.find(.None) is .None && players.find(.Some(1)) is .Some(_)
+        assert players.only([1, 9, 2, 1]).map({ p => p.id }) == [1, 2]
+        let forwards = Table.load_where<Player>("type = ?", [sql.text("Forward")])?
+        assert forwards.len() == 2 && !forwards.has(2)
+    }
+}
+
+test "an index finds the rows that refer to one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        table_fixture()?
+        let goals = Table.load<Goal>()?
+        let scored = goals.index({ g => .Some(g.player_id) })
+        assert scored.many(3).map({ g => g.id }) == [1, 3]
+        assert scored.many(2).is_empty() && !scored.has(2)
+        assert scored.one(1).map({ move g => g.id }) == .Some(2)
+        let assisted = goals.index({ g => g.assist_id })
+        assert assisted.many(1).len() == 1 && assisted.one(9).map({ move g => g.id }) == .Some(3)
+    }
+}

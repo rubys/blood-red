@@ -18,7 +18,7 @@
 /// struct's [[Partial]]; see also [[refresh]] and [[broadcast_removed]].
 namespace red
 
-/// The arguments of `@red.Model(...)`: the first five on the struct, the others on a field.
+/// The arguments of `@red.Model(...)`: the first four on the struct, the others on a field.
 pub struct ModelAttrs {
     pub table: str = "",
     /// SQL for `ORDER BY`. The default is `id`.
@@ -35,6 +35,8 @@ pub struct ModelAttrs {
     pub belongs_to: bool = false,
     /// The field is the number of rows whose column holds this row's id: `comments.article_id`.
     pub count_of: str = "",
+    /// The column a read-only field reads, when it isn't the field's name: `type`.
+    pub column: str = "",
 }
 
 /// How a row looks on a page, for live updates.
