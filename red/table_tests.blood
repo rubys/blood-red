@@ -37,6 +37,10 @@ test "a table finds rows by id, in the model's order" {
         assert players.only([1, 9, 2, 1]).map({ p => p.id }) == [1, 2]
         let forwards = Table.load_where<Player>("type = ?", [sql.text("Forward")])?
         assert forwards.len() == 2 && !forwards.has(2)
+        assert all_where<Player>("type = ?", [sql.text("Forward")])?.map({ p => p.id }) == [3, 1]
+        assert find_by<Player>("type = ?", [sql.text("Forward")])?.map({ move p => p.id }) == .Some(3)
+        assert find_by<Player>("type = ?", [sql.text("Coach")])? is .None
+        assert count_where<Player>("type = ?", [sql.text("Forward")])? == 2
     }
 }
 

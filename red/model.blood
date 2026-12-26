@@ -203,6 +203,27 @@ pub fn red.internal.destroyed<T: Model>(x: T) needs { Cable, sql.Db } fails { sq
     broadcast(Model.topic<T>(x), turbo_stream_remove(dom_id<T>(x)))
 }
 
+// Queries a model's table with a condition: SQL after `WHERE`, with a `?` for each of `params`.
+// The condition is the app's SQL, never a request's.
+
+/// `Person.where(...)`: the rows `condition` picks, in the model's `order`.
+pub fn all_where<T: sql.Row + Model>(condition: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} WHERE $condition ORDER BY ${Model.order<T>()}", params)?
+}
+
+/// `Judge.find_by(...)`: the first of them, or none.
+pub fn find_by<T: sql.Row + Model>(condition: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} WHERE $condition ORDER BY ${Model.order<T>()} LIMIT 1", params)?
+}
+
+/// `Person.where(...).count`.
+pub fn count_where<T: Model>(condition: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.query_one<Counted>("SELECT count(*) AS n FROM ${Model.table<T>()} WHERE $condition", params)?.n
+}
+
+@derive(sql.Row, Copy)
+priv struct Counted { n: i64 }
+
 /// The rows that belong to `parent`. Fails with `Usage` if the model has no `belongs_to` field.
 pub fn children<T: sql.Row + Model>(parent: i64) -> Vec<T> needs { sql.Db } fails { sql.Error } {
     let column = Model.parent<T>()

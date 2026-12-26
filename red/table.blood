@@ -25,10 +25,9 @@ pub fn Table.load<T: sql.Row + Model>() -> Table<T> needs { sql.Db } fails { sql
     Table.of<T>(red.internal.all<T>()?)
 }
 
-/// The rows `condition` (SQL after `WHERE`, with `?` for each of `params`) picks, in the model's
-/// `order`.
+/// The rows [[all_where]] picks.
 pub fn Table.load_where<T: sql.Row + Model>(condition: str, params: [sql.Val]) -> Table<T> needs { sql.Db } fails { sql.Error } {
-    Table.of<T>(sql.query_as<T>("SELECT ${Model.columns<T>()} FROM ${Model.table<T>()} WHERE $condition ORDER BY ${Model.order<T>()}", params)?)
+    Table.of<T>(all_where<T>(condition, params)?)
 }
 
 pub fn Table.len<T>(t: Table<T>) -> u64 { t.rows.len() }
