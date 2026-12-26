@@ -2,7 +2,7 @@
 ///
 /// Give the struct `@derive(sql.Row, red.Model)` and `@red.Model(table: "comments")`. The table needs
 /// an `id INTEGER PRIMARY KEY` and `created_at` and `updated_at` text columns; the struct needs `id`
-/// and may leave the times out. Every other `str` field is one a person may set. Fields of type
+/// and may leave the times out, or read them as `Option<str>`. Every other `str` field is one a person may set. Fields of type
 /// `i64`, `f64`, `bool`, or an `Option` of one of those or of `str`, are read but never set by a
 /// draft, so a model can describe a table that another program owns. That adds:
 ///
@@ -15,7 +15,9 @@
 ///
 /// With a `belongs_to` field, `create` takes the parent's id first, and [[children]] and [[child]]
 /// look rows up by it. With `broadcasts_to`, changes are also sent to open pages, drawn by the
-/// struct's [[Partial]]; see also [[refresh]] and [[broadcast_removed]].
+/// struct's [[Partial]]; see also [[refresh]] and [[broadcast_removed]]. [[all_where]],
+/// [[find_by]] and [[count_where]] query with a condition, and `red.Table` preloads rows to look
+/// up associations in memory.
 namespace red
 
 /// The arguments of `@red.Model(...)`: the first four on the struct, the others on a field.

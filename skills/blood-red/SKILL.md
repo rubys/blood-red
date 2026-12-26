@@ -28,6 +28,9 @@ This one covers only what Blood Red adds; the language's rules and traps are the
 | `redirect_to path, notice:` | `red.redirect(path, "notice")` (always 303); on the next request pass `c.notice` to the page and answer with `c.page(...)`, which clears it |
 | Active Record, `validates :presence`, `length: { minimum: }`, `belongs_to` | `@derive(sql.Row, red.Model)` with `@red.Model(table: ...)`, `presence`, `min_length`, `belongs_to` |
 | `Article.all`, `find`, `create`, `update`, `destroy` | the same names, written by the derive; `create`/`update` return `Result<T, Vec<FieldError>>` |
+| `Person.where(...)`, `find_by`, `.count` | `red.all_where<Person>("type = ?", [sql.text("Judge")])?`, `red.find_by<T>(...)` (an `Option`), `red.count_where<T>(...)` |
+| `includes`, then `heat.entry.lead` | `red.Table.load<Entry>()?` and `entries.get(id)` (`find` for an `Option` id, `only(ids)` for several); `has_many`/`has_one` are `table.index({ f => .Some(f.solo_id) })`, then `.many(id)` or `.one(id)`; `red.ids_of(rows, key)` collects what to look up |
+| `self.inheritance_column`, a column named `type` | `@red.Model(column: "type") kind: Option<str>` |
 | `counter_cache` | `@red.Model(count_of: "comments.article_id")` on an `i64` field |
 | `broadcasts_to`, `turbo_stream_from` | `broadcasts_to: "article_{article_id}_comments"` plus `impl red.Partial`; `red.turbo_stream_from(topic)` in the page |
 | `after_save` broadcasts, sent after commit | `provide { red.Cable.Held } { sql.tx_write(...)? }` |
@@ -234,6 +237,8 @@ After changing a public signature, run `skills/blood-red/sync` to regenerate the
 - One event loop: a slow query holds up every request. One server process: live updates are in
   memory.
 - Models: settable fields are `str`; one `belongs_to`; `presence` and `min_length` only.
+  Associations are looked up in preloaded tables (`red.Table`, `red.Index`), not declared on the
+  model, and nothing loads them lazily.
 - No login, sessions or HTTPS, and no security review.
 
 ## Signatures
@@ -299,9 +304,12 @@ red/model.blood:
   pub struct ModelAttrs
   pub trait Partial
   pub struct Rule
+  pub fn all_where<T: sql.Row + Model>(condition: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { sql.Error }
   pub fn broadcast_removed<T: Model>(gone: Vec<T>) needs { Cable }
   pub fn child<T: sql.Row + Model>(parent: i64, id: i64) -> T needs { sql.Db } fails { sql.Error, std.NotFound }
   pub fn children<T: sql.Row + Model>(parent: i64) -> Vec<T> needs { sql.Db } fails { sql.Error }
+  pub fn count_where<T: Model>(condition: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error }
+  pub fn find_by<T: sql.Row + Model>(condition: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { sql.Error }
   pub fn refresh<T: sql.Row + Model + Partial>(id: i64) needs { Cable, sql.Db } fails { sql.Error, std.NotFound }
 red/model_derive.blood:
 red/routes.blood:
@@ -315,6 +323,23 @@ red/serve.blood:
   pub struct Config
   pub fn Config.from_env() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError }
   pub fn serve(config: Config, hub: CableHub) needs { std.sys.Host, std.tasks.Tasks, http.App, Cable } fails { std.sys.IoError, http.RouteConflict }
+red/table.blood:
+  pub struct Index<T>
+  pub fn Index.has<T>(x: Index<T>, id: i64) -> bool
+  pub fn Index.many<T: Clone>(x: Index<T>, id: i64) -> Vec<T>
+  pub fn Index.one<T: Clone>(x: Index<T>, id: i64) -> Option<T>
+  pub struct Table<T>
+  pub fn Table.find<T: Clone>(t: Table<T>, id: Option<i64>) -> Option<T>
+  pub fn Table.get<T: Clone>(t: Table<T>, id: i64) -> Option<T>
+  pub fn Table.has<T>(t: Table<T>, id: i64) -> bool
+  pub fn Table.index<T: Clone>(t: Table<T>, key: |T| -> Option<i64>) -> Index<T>
+  pub fn Table.len<T>(t: Table<T>) -> u64
+  pub fn Table.load<T: sql.Row + Model>() -> Table<T> needs { sql.Db } fails { sql.Error }
+  pub fn Table.load_where<T: sql.Row + Model>(condition: str, params: [sql.Val]) -> Table<T> needs { sql.Db } fails { sql.Error }
+  pub fn Table.of<T: Model>(move rows: Vec<T>) -> Table<T>
+  pub fn Table.only<T: Clone>(t: Table<T>, ids: [i64]) -> Vec<T>
+  pub fn ids_of<T>(rows: [T], key: |T| -> Option<i64>) -> Vec<i64>
+  pub fn index_rows<T: Clone>(rows: [T], key: |T| -> Option<i64>) -> Index<T>
 red/turbo.blood:
   pub layer Cable.Held: Cable needs { Cable }
   pub layer Cable.Log: Cable, Sent

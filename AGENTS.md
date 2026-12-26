@@ -62,6 +62,7 @@ blood build --dev blog.main -o examples/blog/bin/blog
   layer that serves a Site.
 - `red/routes.blood`: `@derive(red.Routes)`, routes bound to a service's operations.
 - `red/model.blood`, `red/model_derive.blood`: `@derive(red.Model)`.
+- `red/table.blood`: preloaded tables (`red.Table`, `red.Index`), for associations.
 - `red/cable.blood`, `red/turbo.blood`: live updates (Action Cable and the `turbo_cable`
   protocol), `Cable.Held`, `Cable.Log`, Turbo Streams.
 - `red/helpers.blood`: view helpers. `red/serve.blood`: `Config` and `serve`.

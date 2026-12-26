@@ -67,6 +67,7 @@ errors.
 | `resources :articles`, `root` | `red.resources`, `red.root` (`red/app.blood`) |
 | Controllers, `params`, custom routes, `redirect_to`, `flash` | `red.Site`, `red.Context`, `red.redirect` (`red/app.blood`) |
 | Active Record, `validates`, `belongs_to` | `@derive(red.Model)` (`red/model.blood`) |
+| `where`, `find_by`, `count`, `includes` | `red.all_where`, `red.find_by`, `red.count_where`, `red.Table` (`red/table.blood`) |
 | `broadcasts_to`, `turbo_stream_from` | `broadcasts_to:`, `red.turbo_stream_from` (`red/turbo.blood`) |
 | Action Cable, or the `turbo_cable` gem | `red.Cable` and `red.CableHub` (`red/cable.blood`) |
 | ERB | `html"..."`, which escapes what goes into it (`html/`) |
@@ -120,7 +121,9 @@ times how long an edit takes to reach the page and the tests.
 **Models**
 
 - A field that people set must be `str`. A model can have one `belongs_to`, and a count of its
-  children is the only other association.
+  children is the only other association it declares. Other associations are looked up in
+  preloaded tables (`red.Table` by id, `red.Index` by a foreign key), as `includes` would load
+  them; nothing loads an association lazily.
 - The only validations are `presence` and `min_length`.
 - Creating a row reads it back with a second query.
 - Tables and migrations are SQL that you write, and nothing checks them against the structs.
