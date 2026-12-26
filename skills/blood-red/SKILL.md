@@ -224,10 +224,14 @@ you keep, with its reason, in the app's README.
 
 ## Changing Blood Red
 
-Keep app-specific code in the app; put what any app would need in Blood Red. To try a change, point
-the app's `red` and `html` deps at a checkout with `.Path { path: "../blood-red/red" }` and
-`.Path { path: "../blood-red/html" }`. Then push Blood Red, put the commit back in each `rev` (an
-app may have more than one `package.blood`), and run `blood pkg lock`. Report problems in Blood
+Keep app-specific code in the app; put what any app would need in Blood Red. To try a change before
+pushing it, commit it locally and point each `url` at `file:///path/to/blood-red` with that commit as `rev`,
+then run `blood pkg lock` and every `blood` command with `BLOOD_PKG_ALLOW_LOCAL=1` (`red` reaches
+`html` through the same local URL). `.Path` needs both packages in one workspace, and Blood has no
+local override that leaves the manifest alone
+([blood#7707](https://github.com/anomalyco/blood/issues/7707)), so put the `https://` URL back
+before pushing the app. Then push Blood Red, put the commit in each `rev` (an app may have more
+than one `package.blood`), and run `blood pkg lock`. Report problems in Blood
 itself as issues on anomalyco/blood, which takes issues but not outside pull requests.
 
 After changing a public signature, run `skills/blood-red/sync` to regenerate the list below.

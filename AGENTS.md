@@ -51,10 +51,14 @@ blood build --dev blog.main -o examples/blog/bin/blog
   that `blood test` catches a stale example.
 - **A new feature:** add tests in the matching `red/*_tests.blood`, using the whole app in memory
   (`sql.sqlite.Memory`, `red.Cable.Log`, `http.call`) as the existing tests do.
-- **Apps pin a commit.** After pushing, an app picks the change up by putting the new commit in
-  each `rev` of its `package.blood` files (Red Ballroom has two: the root and `worker/`) and
-  running `blood pkg lock` there. To try an unpushed change from an app, point its deps at
-  `.Path { path: "../blood-red/red" }` and `.Path { path: "../blood-red/html" }`.
+- **Apps pin a commit.** After pushing, an app picks the change up by putting the new commit in each
+  `rev` of its `package.blood` files (Red Ballroom has two: the root and `worker/`) and running
+  `blood pkg lock` there. To try an unpushed change from an app, commit it locally and point each
+  `url` at `file:///path/to/blood-red` with that commit as `rev`, then run `blood pkg lock` and
+  every `blood` command with `BLOOD_PKG_ALLOW_LOCAL=1` (`red` reaches `html` through the same local
+  URL). `.Path` needs both packages in one workspace, and Blood has no local override that leaves
+  the manifest alone ([blood#7707](https://github.com/anomalyco/blood/issues/7707)), so put the
+  `https://` URL back before pushing the app.
 
 ## Layout
 
