@@ -95,3 +95,14 @@ pub fn Index.one<T: Clone>(x: Index<T>, id: i64) -> Option<T> {
 }
 
 pub fn Index.has<T>(x: Index<T>, id: i64) -> bool { x.by_key.contains(id) }
+
+/// The ids `key` reads from `rows`, sorted, each once: the rows an association needs, for
+/// [[Table.only]] or a query.
+pub fn ids_of<T>(rows: [T], key: |T| -> Option<i64>) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for row in rows { if key(row) is .Some(id) { ids.push(id) } }
+    ids.sort()
+    let out: Vec<i64> = []
+    for id in ids { if out.is_empty() || out[out.len() - 1] != id { out.push(id) } }
+    out
+}

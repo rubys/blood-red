@@ -49,6 +49,8 @@ test "an index finds the rows that refer to one" {
         assert scored.many(2).is_empty() && !scored.has(2)
         assert scored.one(1).map({ move g => g.id }) == .Some(2)
         let assisted = goals.index({ g => g.assist_id })
+        assert ids_of(goals.rows, { g => g.assist_id }) == [1, 9]
+        assert ids_of(goals.rows, { g => .Some(g.player_id) }) == [1, 3]
         assert assisted.many(1).len() == 1 && assisted.one(9).map({ move g => g.id }) == .Some(3)
     }
 }
