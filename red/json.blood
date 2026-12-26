@@ -1,0 +1,55 @@
+/// JSON responses as Rails renders them: a struct with `@derive(std.Json)` for the body, where
+/// Rails writes a hash or `as_json`.
+///
+/// - [[render_json]]: `render json: value`.
+/// - [[Keyed]]: a hash such as `rows.index_by(&:id)`, an object of values by key, in their order.
+///
+/// Where a row has Rails' `methods:` beside its columns, wrap it: `@std.Json(flatten) row: Person`
+/// and the extra fields after it. Where it has `only:`, a struct with just those fields.
+namespace red
+
+/// `render json: value, status:`: `value` as JSON, with Rails' content type.
+pub fn render_json<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response.text(status, std.json.encode(value)).with_content_type("application/json; charset=utf-8")
+}
+
+/// A Ruby hash in JSON, `{"1": {...}, "2": {...}}`, in the order of `rows`: keys are strings, as
+/// JSON makes them. [[by_id]] makes Rails' `index_by(&:id)` of models, and [[Keyed.by]] that of
+/// other rows; for other keys, give the pairs. It is only written, never read.
+pub struct Keyed<T> { pub rows: Vec<(str, T)> }
+
+/// Model rows by their id.
+pub fn by_id<T: Model + Clone>(rows: [T]) -> Keyed<T> {
+    let out: Vec<(str, T)> = []
+    for row in rows { out.push(("${Model.id_of<T>(row)}", row.clone())) }
+    Keyed { rows: out }
+}
+
+/// Rows by the id `key` reads from each.
+pub fn Keyed.by<T: Clone>(rows: [T], key: |T| -> i64) -> Keyed<T> {
+    let out: Vec<(str, T)> = []
+    for row in rows { out.push(("${key(row)}", row.clone())) }
+    Keyed { rows: out }
+}
+
+pub fn Keyed.len<T>(x: Keyed<T>) -> u64 { x.rows.len() }
+
+impl<T: std.Json> std.Json for Keyed<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        for i in 0..x.rows.len() {
+            if i > 0 { std.json.put(mut out, mut at, ",") }
+            std.json.put_str(mut out, mut at, x.rows[i].0)
+            std.json.put(mut out, mut at, ":")
+            std.Json.to_json<T>(x.rows[i].1, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { unread(at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { unread(at)? }
+    fn absent() -> Self fails { std.json.Bad } { unread(0)? }
+}
+
+priv fn unread<T>(at: u64) -> Keyed<T> fails { std.json.Bad } {
+    fail std.json.Bad { at, expected: "nothing: Keyed is only written", found: .Other }
+}

@@ -1,0 +1,36 @@
+/// JSON responses: rows keyed by id, and Rails' `methods:` as flattened fields.
+namespace red
+
+@derive(sql.Row, Model, std.Json, Eq, Show)
+@red.Model(table: "clubs")
+struct Club {
+    id: i64,
+    name: Option<str>,
+    @red.Model(column: "type") @std.Json(rename: "type") kind: Option<str>,
+}
+
+/// `club.as_json(methods: :initial)`.
+@derive(std.Json)
+struct ClubJson { @std.Json(flatten) club: Club, initial: str }
+
+@derive(std.Json)
+struct League { clubs: Keyed<Club>, shown: Keyed<ClubJson> }
+
+test "json: rows keyed by id, in their order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("""
+            CREATE TABLE clubs(id INTEGER PRIMARY KEY, name TEXT, type TEXT);
+            INSERT INTO clubs VALUES (2, 'Rovers', 'Pro'), (1, 'Wanderers', NULL)
+            """)?
+        let clubs = Club.all()?
+        let shown = clubs.map({ c => ClubJson { club: c.clone(), initial: (c.name ?? "")[0..1].clone() } })
+        let league = League { clubs: by_id(clubs), shown: Keyed.by(shown, { s => s.club.id }) }
+        assert league.clubs.len() == 2
+        assert std.json.encode(league) == "{\"clubs\":{\"1\":{\"id\":1,\"name\":\"Wanderers\",\"type\":null},\"2\":{\"id\":2,\"name\":\"Rovers\",\"type\":\"Pro\"}},\"shown\":{\"1\":{\"id\":1,\"name\":\"Wanderers\",\"type\":null,\"initial\":\"W\"},\"2\":{\"id\":2,\"name\":\"Rovers\",\"type\":\"Pro\",\"initial\":\"R\"}}}"
+        assert std.json.encode(by_id<Club>([])) == "{}"
+        let rows: Vec<(str, Vec<i64>)> = [("1.5", [1, 2])]
+        let pairs = Keyed { rows }
+        assert std.json.encode(pairs) == "{\"1.5\":[1,2]}"
+        assert render_json(201, league).status == 201
+    }
+}
