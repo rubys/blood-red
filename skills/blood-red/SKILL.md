@@ -25,6 +25,8 @@ This one covers only what Blood Red adds; the language's rules and traps are the
 | Controller action | `red.Site.act(c)` matching `c.action`, or the operation a `Routes` service binds |
 | `params[:id]`, `params[:article][:title]` | `c.id()?`, `c.parent_id()?`, `c.segment(back)`, `c.field("article[title]")`, `c.query("x")` |
 | `request.body` as JSON | `c.decode<T>()` into a `@derive(std.Json)` struct |
+| `render json: value` | `red.render_json(200, value)` of a `@derive(std.Json)` struct, with Rails' content type |
+| `rows.index_by(&:id)` in JSON, `as_json(methods: :x)`, `only:` | a `red.Keyed<T>` field: `red.by_id(models)`, `red.Keyed.by(rows, { r => r.id })`, or `red.Keyed { rows: pairs }` for other keys; `@std.Json(flatten) row: T` with the extra fields after it; a struct of just the fields `only:` names |
 | `redirect_to path, notice:` | `red.redirect(path, "notice")` (always 303); on the next request pass `c.notice` to the page and answer with `c.page(...)`, which clears it |
 | Active Record, `validates :presence`, `length: { minimum: }`, `belongs_to` | `@derive(sql.Row, red.Model)` with `@red.Model(table: ...)`, `presence`, `min_length`, `belongs_to` |
 | `Article.all`, `find`, `create`, `update`, `destroy` | the same names, written by the derive; `create`/`update` return `Result<T, Vec<FieldError>>` |
@@ -144,7 +146,8 @@ priv fn add_mark(heat: i64, mark: MarkIn) -> i64 needs { Cable, sql.Db, std.sys.
 A struct can derive both `sql.Row` and `std.Json`: the row a query returns is then the JSON you
 send, and the JSON you receive is the struct you write from. `Option<T>.to_val()` binds `NULL`
 for `.None`. A missing `Option` field decodes as `.None`; use `std.FieldPatch<T>` to tell a
-missing key from `null`.
+missing key from `null`. `std.Json` has no attribute to leave a field out, so where the JSON has
+fewer fields than the model, write a struct of just those.
 
 ### Side effects that every caller should see
 
@@ -203,6 +206,7 @@ Start it from the app's directory: it serves `public/` and writes `storage/` rel
 | A `@derive(red.Routes)` service and its layer | handlers kept as closures or function pointers | Blood can't keep a closure, and a function pointer can't use services |
 | `match try { c.decode<T>()? } { .Ok(v) => v, .Err(a) => return a.answer }` | `c.decode<T>()?` in an action | `Site.act` fails only with `sql.Error` and `std.NotFound`; `http.Answered` must be answered |
 | `c.decode<T>()` with a derived struct | walking a `std.json.Value` key by key | Typed, and a body that doesn't fit gets a 422 naming the field |
+| A response built as `@derive(std.Json)` structs, `red.Keyed` for hashes | `std.json.Writer` field by field | The struct says what the JSON holds, and model rows go in whole |
 | `c.segment(0)` for the **last** `{name}` of the path | counting from the front | It counts from the end; `""` if there's no such segment |
 | `sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, insert, vals, stmt_id)` for many rows | `sql.exec` in a loop | `exec` prepares the statement each time; a statement id reuses one |
 | `PRAGMA journal_mode = DELETE` right after `sql.sqlite.Open`, when Rails shares the file | leaving it in WAL | `Open` switches to WAL, and Rails then fails with `database is locked` ([blood#4261](https://github.com/anomalyco/blood/issues/4261)) |
@@ -301,6 +305,13 @@ red/helpers.blood:
   pub fn link_to(text: str, href: str, class: str) -> http.SafeHtml
   pub fn pluralize(n: i64, noun: str) -> str
   pub fn truncate(s: str, length: u64) -> str requires length >= 3
+red/json.blood:
+  impl<T: std.Json> std.Json for red.Keyed<T>
+  pub struct Keyed<T>
+  pub fn Keyed.by<T: Clone>(rows: [T], key: |T| -> i64) -> Keyed<T>
+  pub fn Keyed.len<T>(x: Keyed<T>) -> u64
+  pub fn by_id<T: Model + Clone>(rows: [T]) -> Keyed<T>
+  pub fn render_json<T: std.Json>(status: u16, value: T) -> http.Response
 red/model.blood:
   pub struct FieldError
   pub fn FieldError.sentence(e: FieldError) -> str

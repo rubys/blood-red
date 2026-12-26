@@ -55,11 +55,12 @@ pub fn db_now() -> str needs { std.sys.Clock } {
     out
 }
 
-/// A stored time as Rails writes it in JSON: `2026-12-24T14:13:07.618Z`.
+/// A stored time (`2026-12-24 14:13:07.618273`, or with a shorter fraction or none) as Rails writes
+/// it in JSON, `Time#iso8601(3)` in UTC: `2026-12-24T14:13:07.618Z`.
 pub fn json_time(stored: str) -> str {
-    if stored.len() < 23 || !stored.is_char_boundary(23) { return stored.clone() }
-    let out = stored.replace(" ", "T")
-    "${out[0..23]}Z"
+    let parts = stored.trim().replace(" ", "T").split(".")
+    let fraction = if parts.len() > 1 { "${parts[1]}000" } else { "000" }
+    "${parts[0]}.${fraction[0..3]}Z"
 }
 
 /// `created_at` as `Created at`.

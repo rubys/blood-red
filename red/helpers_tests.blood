@@ -8,6 +8,8 @@ test "truncate counts characters, not bytes" {
 
 test "times are stored and shown as Rails does" {
     assert json_time("2026-12-24 14:13:07.618350") == "2026-12-24T14:13:07.618Z"
+    assert json_time("2026-12-24 14:13:07.5") == "2026-12-24T14:13:07.500Z"
+    assert json_time("2026-12-24 14:13:07") == "2026-12-24T14:13:07.000Z"
     provide { std.sys.Clock.Fixed } { assert db_now() == "1970-01-01 00:00:00.000000" }
 }
 

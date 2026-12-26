@@ -68,6 +68,7 @@ errors.
 | Controllers, `params`, custom routes, `redirect_to`, `flash` | `red.Site`, `red.Context`, `red.redirect` (`red/app.blood`) |
 | Active Record, `validates`, `belongs_to` | `@derive(red.Model)` (`red/model.blood`) |
 | `where`, `find_by`, `count`, `includes` | `red.all_where`, `red.find_by`, `red.count_where`, `red.Table` (`red/table.blood`) |
+| `render json:`, `index_by(&:id)`, `as_json(methods:)` | `red.render_json`, `red.Keyed`, `@std.Json(flatten)` (`red/json.blood`) |
 | `broadcasts_to`, `turbo_stream_from` | `broadcasts_to:`, `red.turbo_stream_from` (`red/turbo.blood`) |
 | Action Cable, or the `turbo_cable` gem | `red.Cable` and `red.CableHub` (`red/cable.blood`) |
 | ERB | `html"..."`, which escapes what goes into it (`html/`) |
